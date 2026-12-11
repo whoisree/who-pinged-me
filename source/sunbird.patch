@@ -1,0 +1,3032 @@
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 20c3355..5b931ff 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -772,21 +772,31 @@ struct Author {
+    frame:    Option<AvatarDecoration>,
+ }
+ 
++#[derive(Serialize)]
++struct Mention {
++   id: String,
++}
++
+ /// A message as Discord's API and gateway spell one.
+ #[derive(Serialize)]
+ pub struct Message {
+-   id:         String,
+-   channel_id: String,
+-   author:     Author,
+-   content:    String,
++   id:                String,
++   channel_id:        String,
++   author:            Author,
++   content:           String,
++   #[serde(skip_serializing_if = "Option::is_none")]
++   timestamp:         Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+-   guild_id:   Option<String>,
++   guild_id:          Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+-   nonce:      Option<String>,
+-   flags:      u64,
+-   embeds:     Vec<Embed>,
++   nonce:             Option<String>,
++   #[serde(skip_serializing_if = "Option::is_none")]
++   message_reference: Option<Reference>,
++   mentions:          Vec<Mention>,
++   flags:             u64,
++   embeds:            Vec<Embed>,
+    #[serde(rename = "attachments")]
+-   files:      Vec<File>,
++   files:             Vec<File>,
+ }
+ 
+ impl Message {
+@@ -794,20 +804,23 @@ impl Message {
+    #[must_use]
+    pub fn new(id: u64) -> Self {
+       Self {
+-         id:         id.to_string(),
+-         channel_id: "1".to_owned(),
+-         author:     Author {
++         id:                id.to_string(),
++         channel_id:        "1".to_owned(),
++         author:            Author {
+             id:       (ACCOUNT + 1).to_string(),
+             username: "someone".to_owned(),
+             bot:      false,
+             frame:    None,
+          },
+-         content:    String::new(),
+-         guild_id:   None,
+-         nonce:      None,
+-         flags:      0,
+-         embeds:     Vec::new(),
+-         files:      Vec::new(),
++         content:           String::new(),
++         timestamp:         None,
++         guild_id:          None,
++         nonce:             None,
++         message_reference: None,
++         mentions:          Vec::new(),
++         flags:             0,
++         embeds:            Vec::new(),
++         files:             Vec::new(),
+       }
+    }
+ 
+@@ -835,6 +848,30 @@ impl Message {
+       self
+    }
+ 
++   #[must_use]
++   pub fn at(mut self, timestamp: &str) -> Self {
++      self.timestamp = Some(timestamp.to_owned());
++      self
++   }
++
++   /// Mentions `user` directly.
++   #[must_use]
++   pub fn mentioning(mut self, user: u64) -> Self {
++      self.mentions.push(Mention {
++         id: user.to_string(),
++      });
++      self
++   }
++
++   /// Replies to another message.
++   #[must_use]
++   pub fn replying_to(mut self, message: u64) -> Self {
++      self.message_reference = Some(Reference {
++         message_id: message.to_string(),
++      });
++      self
++   }
++
+    /// From an author with a decoration around their avatar.
+    #[must_use]
+    pub fn decorated(mut self) -> Self {
+@@ -933,6 +970,17 @@ impl App {
+       RECORDER.reply(request, status);
+    }
+ 
++   /// Answers the request with the supplied JSON fixture.
++   pub fn reply_json(&self, request: Api, json: &str) {
++      RECORDER.reply_json(request, json);
++   }
++
++   /// Whether the plugin has a custom page open.
++   #[must_use]
++   pub fn page_open(&self) -> bool {
++      RECORDER.page().is_some()
++   }
++
+    /// The row the plugin added to the message menu.
+    ///
+    /// # Panics
+@@ -1630,6 +1678,24 @@ impl Page<'_> {
+       self.app.settle();
+    }
+ 
++   /// Selects an option by value in the indexed page dropdown.
++   ///
++   /// # Panics
++   ///
++   /// When the dropdown or option is missing.
++   pub fn pick(&self, index: usize, value: &str) {
++      let node = self
++         .nodes()
++         .into_iter()
++         .filter(|node| matches!(node.kind, PageKind::Select { .. }))
++         .nth(index)
++         .expect("page dropdown exists");
++      let PageKind::Select { entries, .. } = &node.kind else { unreachable!() };
++      assert!(entries.iter().any(|entry| entry.value == value));
++      phoenix_runtime::wasm_page_event(self.id, PageEvent::Typed(node.key, value.to_owned()));
++      self.app.settle();
++   }
++
+    /// Presses its button `button`, counted from 0 as [`Page::buttons`]
+    /// lists them.
+    ///
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index 0e4bff3..519c9c3 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -94,7 +94,7 @@ struct State {
+    /// Menu rows by the menu they sit in, with their labels.
+    actions:  Vec<(MenuTarget, String, u64)>,
+    /// The status each scripted Discord request gets.
+-   replies:  Vec<(Api, u16)>,
++   replies:  Vec<(Api, u16, Option<Vec<u8>>)>,
+    requests: Vec<Api>,
+    toasts:   Vec<String>,
+    /// The links the plugins opened in the browser.
+@@ -238,7 +238,11 @@ impl Recorder {
+    }
+ 
+    pub fn reply(&self, request: Api, status: u16) {
+-      self.with(|state| state.replies.push((request, status)));
++      self.with(|state| state.replies.push((request, status, None)));
++   }
++
++   pub fn reply_json(&self, request: Api, json: &str) {
++      self.with(|state| state.replies.push((request, 200, Some(json.as_bytes().to_vec()))));
+    }
+ 
+    /// The id and label of the row the plugins last added to `menu`.
+@@ -422,16 +426,16 @@ impl Platform for Recorder {
+             .replies
+             .iter()
+             .rev()
+-            .find(|(known, _)| *known == request)
+-            .map(|(_, status)| *status);
++            .find(|(known, ..)| *known == request)
++            .map(|(_, status, body)| (*status, body.clone()));
+          state.requests.push(request);
+          status
+       });
+-      let status = status.ok_or(DiscordError::NoSession)?;
++      let (status, body) = status.ok_or(DiscordError::NoSession)?;
+       Ok(Response {
+          status:  i32::from(status),
+          headers: Vec::new(),
+-         body:    if status == 200 { answer } else { Vec::new() },
++         body:    body.unwrap_or_else(|| if status == 200 { answer } else { Vec::new() }),
+       })
+    }
+ 
+@@ -706,6 +710,18 @@ impl Platform for Recorder {
+       Ok(())
+    }
+ 
++   fn open_server(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
++      if !self.asked("open_server", format!("open_server {id:?}")) {
++         return Err(UiRefusal::NotOnThisPlatform);
++      }
++      if !page.valid_server_layout() {
++         return Err(UiRefusal::Failed);
++      }
++      self.keep(format!("page {id}"));
++      self.with(|state| state.page = Some((id, page.clone())));
++      Ok(())
++   }
++
+    fn insert_composer(&self, text: &str) -> Result<(), UiRefusal> {
+       if !self.asked("insert_composer", format!("insert_composer {text:?}")) {
+          return Err(UiRefusal::NotOnThisPlatform);
+diff --git a/crates/plugin-harness/tests/plugins/main.rs b/crates/plugin-harness/tests/plugins/main.rs
+index 4d9913e..f85c1b2 100644
+--- a/crates/plugin-harness/tests/plugins/main.rs
++++ b/crates/plugin-harness/tests/plugins/main.rs
+@@ -58,3 +58,4 @@ mod unsuppress_embeds;
+ mod valid_user;
+ mod view_raw;
+ mod voice_indicator;
++mod who_pinged_me;
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index e3a4d84..272a733 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -2204,7 +2204,7 @@ fn add_server_list_button<'js>(
+             if let Some(label) = label
+                && held(&ctx)
+             {
+-               server_list::set(Button { id, label });
++               server_list::set(Button { id, label, active: false });
+             }
+             Ok(())
+          },
+@@ -2219,7 +2219,7 @@ fn add_server_list_button<'js>(
+       .borrow_mut()
+       .push((id, plugin.to_owned(), on_press));
+    drop(registry);
+-   server_list::set(Button { id, label });
++   server_list::set(Button { id, label, active: false });
+    Ok(remove)
+ }
+ 
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index aa009bc..ef206fe 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -903,7 +903,11 @@ impl Platform for Desktop {
+                toolbar::set(id, icon, label, 0);
+             }
+          },
+-         Some(MountSlot::ServerList) => server_list::set(server_list::Button { id, label }),
++         Some(MountSlot::ServerList) => server_list::set(server_list::Button {
++            id,
++            label,
++            active: button.active,
++         }),
+          Some(MountSlot::GifPicker) => gif_picker::set_button(
+             buttons::Button {
+                id,
+@@ -1014,7 +1018,21 @@ impl Platform for Desktop {
+       Ok(())
+    }
+ 
++   fn open_server(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
++      if !modal::supports_server_tree() {
++         return Err(UiRefusal::NotFoundInThisBuild);
++      }
++      if !page.valid_server_layout() {
++         return Err(UiRefusal::Failed);
++      }
++      modal::show_server(id, page);
++      Ok(())
++   }
++
+    fn update_page(&self, id: u64, page: &PageSpec) {
++      if modal::update_server(id, page) {
++         return;
++      }
+       let shown = PAGES
+          .lock()
+          .unwrap_or_else(PoisonError::into_inner)
+@@ -1026,6 +1044,10 @@ impl Platform for Desktop {
+    }
+ 
+    fn close_page(&self, id: u64) {
++      if modal::close_server(id) {
++         modal::recycle_sliders(id);
++         return;
++      }
+       let shown = PAGES
+          .lock()
+          .unwrap_or_else(PoisonError::into_inner)
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 8fa16e2..bed4e88 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -8,6 +8,7 @@
+ //! overlays.
+ 
+ use std::{
++   cell::RefCell,
+    collections::{
+       BTreeSet,
+       HashMap,
+@@ -52,6 +53,7 @@ use phoenix_runtime::{
+    PageEvent,
+    PageKind,
+    PageNode,
++   PageSpec,
+    SelectEntry,
+    SliderMark,
+    TextStyle,
+@@ -1243,7 +1245,34 @@ enum ModalAction {
+ 
+ static MODAL_ACTIONS: LazyLock<Mutex<Vec<ModalAction>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+ 
++const SERVER_ACTION: u64 = 1 << 45;
++static NEXT_SERVER_ACTION: AtomicU64 = AtomicU64::new(1);
++static SERVER_ACTIONS: LazyLock<Mutex<HashMap<u64, ModalAction>>> = LazyLock::new(Mutex::default);
++
++thread_local! {
++   static DRAWING_SERVER: RefCell<Option<HashMap<u64, ModalAction>>> = const { RefCell::new(None) };
++}
++
++fn action_visible(id: u64) -> bool {
++   id & SERVER_ACTION != 0 || active_modal().active.is_some()
++}
++
++fn clear_server_actions() {
++   SERVER_ACTIONS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .clear();
++}
++
+ fn register_modal_action(action: ModalAction) -> u64 {
++   if let Some(id) = DRAWING_SERVER.with_borrow_mut(|drawing| {
++      let actions = drawing.as_mut()?;
++      let id = SERVER_ACTION | NEXT_SERVER_ACTION.fetch_add(1, Ordering::Relaxed);
++      actions.insert(id, action.clone());
++      Some(id)
++   }) {
++      return id;
++   }
+    let mut list = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    let id = list.len() as u64;
+    list.push(action);
+@@ -1251,6 +1280,13 @@ fn register_modal_action(action: ModalAction) -> u64 {
+ }
+ 
+ fn lookup_modal_action(id: u64) -> Option<ModalAction> {
++   if id & SERVER_ACTION != 0 {
++      return SERVER_ACTIONS
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .get(&id)
++         .cloned();
++   }
+    let list = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    usize::try_from(id)
+       .ok()
+@@ -1436,11 +1472,11 @@ unsafe fn modal_press(
+    _app: *mut u8,
+ ) {
+    let _ = std::panic::catch_unwind(|| {
+-      if phase != PHASE_BUBBLE || !hovered(hitbox, window) || active_modal().active.is_none() {
++      let id = (data as u64).wrapping_sub(1);
++      if phase != PHASE_BUBBLE || !hovered(hitbox, window) || !action_visible(id) {
+          return;
+       }
+-      if let Some(ModalAction::PageButton(cb)) = lookup_modal_action((data as u64).wrapping_sub(1))
+-      {
++      if let Some(ModalAction::PageButton(cb)) = lookup_modal_action(id) {
+          page_work(move || cb());
+       }
+    });
+@@ -1612,12 +1648,11 @@ unsafe extern "C" fn modal_button_callback(
+       return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+-      if active_modal().active.is_none() {
+-         return;
+-      }
+       // SAFETY: `self_ptr` points to `RcInner.action_id`.
+       let id = unsafe { *self_ptr };
+-      if let Some(action) = lookup_modal_action(id) {
++      if action_visible(id)
++         && let Some(action) = lookup_modal_action(id)
++      {
+          run_action(action, app);
+       }
+    });
+@@ -2791,6 +2826,7 @@ unsafe extern "C" fn overlay_render_detour(
+       return out;
+    }
+    gpui::with_app(app, || {
++      push_local_server(sret, window, app);
+       push_modal(sret, window, cx);
+       // Banners go here even while Settings is open and draws its own copy over
+       // itself: this one lies right under it, and is already there the moment
+@@ -2963,9 +2999,11 @@ unsafe extern "C" fn settings_layer_detour(
+    out
+ }
+ 
++const WHITE_SPACE_NORMAL: u8 = 0;
+ const WHITE_SPACE_NOWRAP: u8 = 1;
+ const FLEX_NOWRAP: u8 = 0;
+ const FLEX_WRAP: u8 = 1;
++const OVERFLOW_HIDDEN: u8 = 2;
+ const OVERFLOW_SCROLL: u8 = 3;
+ /// Room above a slider for its value bubble. With a label row above it, the
+ /// bubble rose 15px past a modal body's top edge (measured on Windows), so
+@@ -3078,10 +3116,21 @@ fn mono_div(mut any: RawAnyElement, argb: u32) -> Option<RawDiv> {
+ }
+ 
+ /// A plugin's image from `url`, `width` by `height` pixels.
+-fn image_div(url: &str, width: u32, height: u32) -> Option<RawDiv> {
++fn image_div(url: &str, width: u32, height: u32, rounded: bool) -> Option<RawDiv> {
+    let px = |len: u32| f32::from(u16::try_from(len).unwrap_or(u16::MAX));
+-   let mut image = gpui::image_any(url, px(width), px(height), 0.0)?;
++   let radius = if rounded { px(width.min(height)) / 2.0 } else { 0.0 };
++   let mut image = gpui::image_any(url, px(width), px(height), radius)?;
+    let mut wrap = gpui::raw_div()?;
++   if rounded {
++      gpui::style_div(&mut wrap, |s| {
++         s.length(s.at.size[0], gpui_px(px(width)));
++         s.length(s.at.size[1], gpui_px(px(height)));
++         s.lengths(&s.at.corner_radii, gpui_px(radius));
++         s.float(s.at.flex_shrink, 0.0);
++         s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
++         s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
++      });
++   }
+    gpui::push_any(&mut wrap, &mut image).then_some(wrap)
+ }
+ 
+@@ -3526,6 +3575,7 @@ fn build_page_body(
+                on_event,
+                window,
+                app,
++               server: false,
+             };
+             if let Some(div) = tree.build(root) {
+                body = gpui::push_div(body, div);
+@@ -3596,6 +3646,332 @@ impl Select<'_> {
+ /// key. Discord's own select keeps its menu open itself.
+ static OPEN_SELECTS: Mutex<BTreeSet<(u64, u32)>> = Mutex::new(BTreeSet::new());
+ 
++struct LocalServer {
++   id:      u64,
++   page:    PageSpec,
++   channel: Option<u64>,
++}
++
++static LOCAL_SERVER: Mutex<Option<LocalServer>> = Mutex::new(None);
++
++fn workspace_channel() -> Option<u64> {
++   #[cfg(any(x86_desktop, arm64_desktop))]
++   return crate::composer::input::drawn_channel();
++   #[cfg(not(any(x86_desktop, arm64_desktop)))]
++   None
++}
++
++pub fn supports_server_tree() -> bool {
++   hooked() && gpui::supports_push_any() && crate::sidebar::has_rail_width()
++}
++
++pub fn show_server(id: u64, page: &PageSpec) {
++   let previous = LOCAL_SERVER
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .replace(LocalServer {
++         id,
++         page: page.clone(),
++         channel: workspace_channel(),
++      });
++   if let Some(previous) = previous {
++      clear_server_actions();
++      recycle_sliders(previous.id);
++      phoenix_runtime::wasm_page_event(previous.id, PageEvent::Dismissed);
++   }
++   refresh_overlays();
++}
++
++pub fn update_server(id: u64, page: &PageSpec) -> bool {
++   let mut server = LOCAL_SERVER.lock().unwrap_or_else(PoisonError::into_inner);
++   let Some(current) = server.as_mut().filter(|current| current.id == id) else {
++      return false;
++   };
++   current.page = page.clone();
++   drop(server);
++   refresh_overlays();
++   true
++}
++
++pub fn close_server(id: u64) -> bool {
++   let removed = LOCAL_SERVER
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .take_if(|current| current.id == id);
++   if removed.is_none() {
++      return false;
++   }
++   clear_server_actions();
++   refresh_overlays();
++   true
++}
++
++fn push_local_server(sret: *mut RawVecAny, window: *mut c_void, app: *mut c_void) {
++   if window.is_null() || app.is_null() {
++      return;
++   }
++   let mut server = LOCAL_SERVER.lock().unwrap_or_else(PoisonError::into_inner);
++   let Some(current) = server.as_mut() else {
++      return;
++   };
++   let id = current.id;
++   if let Some(channel) = workspace_channel() {
++      if current.channel.is_some_and(|previous| channel != previous) {
++         drop(server);
++         page_work(move || {
++            if close_server(id) {
++               recycle_sliders(id);
++               phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed);
++            }
++         });
++         return;
++      }
++      current.channel = Some(channel);
++   }
++   let page = current.page.clone();
++   drop(server);
++   let _ = std::panic::catch_unwind(|| {
++      if let Some(content) = server_tree(id, &page, window, app) {
++         push_overlay(sret, content);
++      }
++   });
++}
++
++const SERVER_HEADER_HEIGHT: f32 = 54.0;
++const SERVER_FILTER_HEIGHT: f32 = 44.0;
++const SERVER_GUTTER: f32 = 16.0;
++
++fn server_tree(id: u64, page: &PageSpec, window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
++   let msym = MODAL_SYM.get()?;
++   let on_event: Arc<dyn Fn(PageEvent) + Send + Sync> =
++      Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event));
++   let tree = Tree {
++      msym,
++      page: id,
++      on_event: &on_event,
++      window,
++      app,
++      server: true,
++   };
++   DRAWING_SERVER.with_borrow_mut(|drawing| *drawing = Some(HashMap::new()));
++   let frame = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++      build_server_workspace(&tree, page)
++   }));
++   let actions = DRAWING_SERVER.with_borrow_mut(Option::take)?;
++   let frame = frame.ok()??;
++   *SERVER_ACTIONS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner) = actions;
++   Some(frame)
++}
++
++fn build_server_workspace(tree: &Tree<'_>, page: &PageSpec) -> Option<RawDiv> {
++   use crate::mana_theme::{
++      color_to_hsla,
++      sunbird_palette,
++   };
++
++   let (channels, header, messages, authors) = match page.root.children.as_slice() {
++      [channels, messages] => (channels, None, messages, None),
++      [channels, header, messages] => (channels, Some(header), messages, None),
++      [channels, header, messages, authors] => (channels, Some(header), messages, Some(authors)),
++      _ => return None,
++   };
++   let palette = sunbird_palette();
++   let navigation = color_to_hsla(palette.bg_surface.mix(palette.bg_code, 0.32), Some(1.0));
++   let feed = color_to_hsla(palette.bg_surface, Some(1.0));
++   let border = color_to_hsla(palette.border, Some(0.78));
++   let mut frame = gpui::h_row(0.0, false)?;
++   let rail = crate::sidebar::rail_width()?;
++   gpui::style_div(&mut frame, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.length(s.at.inset[0], gpui_px(30.0));
++      s.lengths(&s.at.inset[1..3], gpui_px(0.0));
++      s.length(s.at.inset[3], gpui_px(rail));
++   });
++   swallow_presses(&mut frame);
++
++   let mut sidebar = gpui::v_stack(0.0)?;
++   gpui::style_div(&mut sidebar, |s| {
++      s.length(s.at.size[0], gpui::zoomed(232.0));
++      s.length(s.at.size[1], W_FULL);
++      s.float(s.at.flex_shrink, 0.0);
++      s.length(s.at.border_widths[1], gpui_px(1.0));
++      s.hsla(s.at.border_color, border);
++      s.solid_background(navigation);
++   });
++   let mut name = server_header_row(false, border)?;
++   name = gpui::push_div(name, plain_text_div(&page.title, None, 15.0)?);
++   sidebar = gpui::push_div(sidebar, name);
++   let mut channel_list = gpui::v_stack(4.0)?;
++   gpui::style_div(&mut channel_list, |s| s.pad_xy(10.0, 14.0));
++   for item in &channels.children {
++      let mut entry = gpui::raw_div()?;
++      let active = matches!(item.kind, PageKind::Button { active: true, .. });
++      gpui::style_div(&mut entry, |s| {
++         s.length(s.at.size[0], W_FULL);
++         s.lengths(&s.at.corner_radii, gpui_px(6.0));
++         if active {
++            s.solid_background(color_to_hsla(palette.accent, Some(0.19)));
++            s.length(s.at.border_widths[3], gpui_px(2.0));
++            s.hsla(s.at.border_color, color_to_hsla(palette.accent, None));
++         }
++      });
++      let control = match &item.kind {
++         PageKind::Button {
++            label,
++            style,
++            disabled,
++            ..
++         } => {
++            if label.starts_with("# ") && !disabled {
++               let key = item.key;
++               let on_event = Arc::clone(tree.on_event);
++               let action = register_modal_action(ModalAction::PageButton(Arc::new(move || {
++                  on_event(PageEvent::Pressed(key));
++               })));
++               gpui::pointing(&mut entry);
++               listen_mouse_down(&mut entry, (action + 1) as *mut u8, &MODAL_PRESS_VTBL);
++               #[cfg(x86_desktop)]
++               if !active {
++                  gpui::hover_style(
++                     &mut entry,
++                     &format!("sunbird-channel-{}-{key}", tree.page),
++                     |s| s.solid_background(
++                        color_to_hsla(palette.bg_surface.mix(palette.text, 0.09), Some(1.0)),
++                     ),
++                  );
++               }
++            }
++            tree.button(item, label, *style, false, *disabled)?
++         },
++         _ => tree.build(item)?,
++      };
++      channel_list = gpui::push_div(channel_list, gpui::push_div(entry, control));
++   }
++   sidebar = gpui::push_div(sidebar, channel_list);
++   frame = gpui::push_div(frame, sidebar);
++
++   let mut workspace = gpui::v_stack(0.0)?;
++   gpui::style_div(&mut workspace, |s| {
++      s.lengths(&s.at.size, W_FULL);
++      s.length(s.at.min_size[0], gpui_px(0.0));
++      s.float(s.at.flex_shrink, 1.0);
++      s.solid_background(feed);
++   });
++   let top = if let Some(header) = header {
++      workspace = gpui::push_div(workspace, channel_toolbar(tree, header, border)?);
++      if let Some(filters) = header.children.get(3) {
++         workspace = gpui::push_div(workspace, server_filters(tree, filters, border)?);
++         SERVER_HEADER_HEIGHT + SERVER_FILTER_HEIGHT
++      } else {
++         SERVER_HEADER_HEIGHT
++      }
++   } else {
++      0.0
++   };
++   let mut body = gpui::h_row(0.0, false)?;
++   gpui::style_div(&mut body, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.lengths(&s.at.inset[1..], gpui_px(0.0));
++      s.length(s.at.inset[0], gpui_px(top));
++   });
++   let mut messages_view = server_scroll(tree, "feed")?;
++   gpui::style_div(&mut messages_view, |s| {
++      s.length(s.at.size[0], W_FULL);
++      s.length(s.at.min_size[0], gpui_px(0.0));
++      s.float(s.at.flex_shrink, 1.0);
++   });
++   messages_view = gpui::push_div(messages_view, tree.build(messages)?);
++   body = gpui::push_div(body, messages_view);
++   if let Some(authors) = authors {
++      let mut panel = server_scroll(tree, "authors")?;
++      gpui::style_div(&mut panel, |s| {
++         s.length(s.at.size[0], gpui::zoomed(214.0));
++         s.float(s.at.flex_shrink, 0.0);
++         s.length(s.at.border_widths[3], gpui_px(1.0));
++         s.hsla(s.at.border_color, border);
++         s.solid_background(navigation);
++      });
++      panel = gpui::push_div(panel, tree.build(authors)?);
++      body = gpui::push_div(body, panel);
++   }
++   workspace = gpui::push_div(workspace, body);
++   Some(gpui::push_div(frame, workspace))
++}
++
++fn server_header_row(spread: bool, border: [f32; 4]) -> Option<RawDiv> {
++   let mut header = gpui::h_row(12.0, spread)?;
++   gpui::style_div(&mut header, |s| {
++      s.length(s.at.size[0], W_FULL);
++      s.length(s.at.size[1], gpui_px(SERVER_HEADER_HEIGHT));
++      s.length(s.at.border_widths[2], gpui_px(1.0));
++      s.hsla(s.at.border_color, border);
++      s.pad_xy(SERVER_GUTTER, 0.0);
++   });
++   Some(header)
++}
++
++fn channel_toolbar(tree: &Tree<'_>, node: &PageNode, border: [f32; 4]) -> Option<RawDiv> {
++   let [title, actions, search, ..] = node.children.as_slice() else {
++      return None;
++   };
++   let mut header = server_header_row(true, border)?;
++   header = gpui::push_div(header, tree.build(title)?);
++
++   let mut toolbar = gpui::h_row(8.0, false)?;
++   toolbar = gpui::push_div(toolbar, tree.build(actions)?);
++   if let Some(input) = tree.build(search) {
++      let mut field = gpui::v_stack(0.0)?;
++      gpui::style_div(&mut field, |s| {
++         s.length(s.at.size[0], gpui::zoomed(184.0));
++         s.length(s.at.min_size[0], gpui::zoomed(110.0));
++      });
++      toolbar = gpui::push_div(toolbar, gpui::push_div(field, input));
++   }
++   Some(gpui::push_div(header, toolbar))
++}
++
++fn server_filters(tree: &Tree<'_>, node: &PageNode, border: [f32; 4]) -> Option<RawDiv> {
++   let mut filters = gpui::h_row(8.0, false)?;
++   gpui::style_div(&mut filters, |s| {
++      s.length(s.at.size[0], W_FULL);
++      s.length(s.at.size[1], gpui_px(SERVER_FILTER_HEIGHT));
++      s.length(s.at.border_widths[2], gpui_px(1.0));
++      s.hsla(s.at.border_color, border);
++      s.pad_xy(SERVER_GUTTER, 0.0);
++   });
++   for control in &node.children {
++      let rendered = tree.build(control)?;
++      if matches!(control.kind, PageKind::Select { .. }) {
++         let mut picker = gpui::v_stack(0.0)?;
++         gpui::style_div(&mut picker, |s| {
++            s.length(s.at.size[0], gpui::zoomed(154.0));
++            s.length(s.at.min_size[0], gpui::zoomed(100.0));
++         });
++         filters = gpui::push_div(filters, gpui::push_div(picker, rendered));
++      } else {
++         filters = gpui::push_div(filters, rendered);
++      }
++   }
++   Some(filters)
++}
++
++fn server_scroll(tree: &Tree<'_>, pane: &str) -> Option<RawDiv> {
++   let mut scroll = gpui::v_stack(0.0)?;
++   gpui::style_div(&mut scroll, |s| {
++      s.length(s.at.size[1], W_FULL);
++      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
++      s.set(s.at.overflow_y, OVERFLOW_SCROLL);
++      s.pad_xy(SERVER_GUTTER, 16.0);
++   });
++   Some(div_with_id(
++      tree.msym,
++      scroll,
++      &format!("sunbird-local-server-{}-{pane}", tree.page),
++   ))
++}
++
+ /// What drawing a wasm page's tree needs at every node.
+ struct Tree<'a> {
+    msym:     &'a ModalSymbols,
+@@ -3603,6 +3979,7 @@ struct Tree<'a> {
+    on_event: &'a Arc<dyn Fn(PageEvent) + Send + Sync>,
+    window:   *mut c_void,
+    app:      *mut c_void,
++   server:   bool,
+ }
+ 
+ impl Tree<'_> {
+@@ -3626,6 +4003,9 @@ impl Tree<'_> {
+             gpui::style_div(&mut row, |s| {
+                s.set(s.at.align_items, align_items(*align));
+                s.set(s.at.flex_wrap, if *wrap { FLEX_WRAP } else { FLEX_NOWRAP });
++               if self.server {
++                  s.length(s.at.min_size[0], gpui_px(0.0));
++               }
+             });
+             Some(self.children(row, node))
+          },
+@@ -3634,6 +4014,9 @@ impl Tree<'_> {
+             gpui::style_div(&mut column, |s| {
+                s.length(s.at.size[0], W_FULL);
+                s.set(s.at.align_items, align_items(*align));
++               if self.server {
++                  s.length(s.at.min_size[0], gpui_px(0.0));
++               }
+             });
+             Some(self.children(column, node))
+          },
+@@ -3712,8 +4095,8 @@ impl Tree<'_> {
+             });
+             Some(line)
+          },
+-         PageKind::Icon(IconSpec::Url(url)) => image_div(url, 20, 20),
+-         PageKind::Image { url, width, height } => image_div(url, *width, *height),
++         PageKind::Icon(IconSpec::Url(url)) => image_div(url, 20, 20, false),
++         PageKind::Image { url, width, height } => image_div(url, *width, *height, self.server),
+          PageKind::Select { entries, selected } => self.select(node, entries, selected.as_deref()),
+          // Segmented controls, progress bars, radios, checkboxes and badges.
+          _ => self.discords(node),
+@@ -3988,7 +4371,10 @@ impl Tree<'_> {
+             on_event(PageEvent::Pressed(key));
+          }
+       }));
+-      let wrap = gpui::raw_div()?;
++      let mut wrap = gpui::raw_div()?;
++      if self.server && style == ButtonStyle::Ghost {
++         gpui::style_div(&mut wrap, |s| s.float(s.at.flex_shrink, 0.0));
++      }
+       Some(push_modal_button(wrap, &self.id(node), label, variant, BtnSize::Small, action))
+    }
+ 
+@@ -4042,8 +4428,18 @@ impl Tree<'_> {
+          TextStyle::Body => (13.5, argb),
+       };
+       let mut block = gpui::v_stack(2.0)?;
++      if self.server {
++         gpui::style_div(&mut block, |s| s.length(s.at.min_size[0], gpui_px(0.0)));
++      }
+       for line in text.lines() {
+-         block = gpui::push_div(block, plain_text_div(line, argb, font_px)?);
++         let mut text = plain_text_div(line, argb, font_px)?;
++         if self.server {
++            gpui::style_div(&mut text, |s| {
++               s.length(s.at.min_size[0], gpui_px(0.0));
++               s.set(s.at.white_space, WHITE_SPACE_NORMAL);
++            });
++         }
++         block = gpui::push_div(block, text);
+       }
+       Some(block)
+    }
+diff --git a/crates/runtime-desktop/src/server_list.rs b/crates/runtime-desktop/src/server_list.rs
+index 10bfc2f..36c63a1 100644
+--- a/crates/runtime-desktop/src/server_list.rs
++++ b/crates/runtime-desktop/src/server_list.rs
+@@ -54,8 +54,9 @@ use crate::{
+ 
+ /// A plugin's button, as drawn.
+ pub struct Button {
+-   pub id:    u64,
+-   pub label: String,
++   pub id:     u64,
++   pub label:  String,
++   pub active: bool,
+ }
+ 
+ /// `fn(out, &Rail, index, u32, bool, window, cx) -> out`, with one more
+@@ -161,13 +162,19 @@ pub fn ready() -> bool {
+ pub fn set(button: Button) {
+    let mut buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
+    // A new label can wrap to another line, so Home's height changes too.
+-   if let Some(known) = buttons.iter_mut().find(|known| known.id == button.id) {
++   let height_changed = if let Some(known) = buttons.iter_mut().find(|known| known.id == button.id)
++   {
++      let changed = known.label != button.label;
+       *known = button;
++      changed
+    } else {
+       buttons.push(button);
+-   }
++      true
++   };
+    drop(buttons);
+-   REMEASURE.store(true, Ordering::Release);
++   if height_changed {
++      REMEASURE.store(true, Ordering::Release);
++   }
+    invalidate();
+ }
+ 
+@@ -192,7 +199,9 @@ pub fn invalidate() {
+ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut c_void) -> *mut u8 {
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    // SAFETY: Rail::render receives the live Window on GPUI's UI thread.
+-   unsafe { crate::redraw::capture(crate::redraw::Target::ServerRail, window) };
++   unsafe {
++      crate::redraw::capture(crate::redraw::Target::ServerRail, window)
++   };
+    // The jump is written just before `HEIGHTS` is set, all before Discord
+    // runs.
+    let heights = HEIGHTS.wait();
+@@ -285,7 +294,14 @@ fn pill(button: &Button) -> Option<RawDiv> {
+       s.set(s.at.justify_content, JUSTIFY_CENTER);
+       s.set(s.at.align_items, ALIGN_CENTER);
+       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+-      s.solid_background(color_to_hsla(palette.bg_surface, None));
++      let background = if button.active {
++         s.length(s.at.border_widths[3], gpui_px(3.0));
++         s.hsla(s.at.border_color, color_to_hsla(palette.accent, None));
++         palette.bg_surface.mix(palette.accent, 0.23)
++      } else {
++         palette.bg_surface
++      };
++      s.solid_background(color_to_hsla(background, None));
+    });
+    #[cfg(all(windows, x86_desktop))]
+    gpui::hover_background(
+@@ -297,7 +313,12 @@ fn pill(button: &Button) -> Option<RawDiv> {
+    style_div(&mut label, |s| {
+       s.length(s.at.font_size, gpui_px(FONT_PX));
+       s.length(s.at.line_height, gpui_px(FONT_PX + 3.0));
+-      s.hsla(s.at.text_color, color_to_hsla(palette.text_muted, None));
++      let text = if button.active {
++         palette.text
++      } else {
++         palette.text_muted
++      };
++      s.hsla(s.at.text_color, color_to_hsla(text, None));
+       if let Some(field) = s.at.font_weight {
+          // `Some(FontWeight(weight))`, laid out as `Some(f32)`.
+          s.float(field, SEMIBOLD);
+diff --git a/crates/runtime-desktop/src/sidebar.rs b/crates/runtime-desktop/src/sidebar.rs
+index 226e1c4..a2d3dfa 100644
+--- a/crates/runtime-desktop/src/sidebar.rs
++++ b/crates/runtime-desktop/src/sidebar.rs
+@@ -200,6 +200,17 @@ pub fn ready() -> bool {
+    READY.load(Ordering::Acquire)
+ }
+ 
++pub fn rail_width() -> Option<f32> {
++   let rail = RAIL.get()?;
++   // SAFETY: called from a workspace render on the UI thread.
++   let width = unsafe { rail() };
++   (width.is_finite() && width > 0.0).then_some(width + RAIL_BORDER)
++}
++
++pub fn has_rail_width() -> bool {
++   RAIL.get().is_some()
++}
++
+ unsafe extern "C" fn width_detour(root: *const c_void, cx: *const c_void) -> f32 {
+    if COLLAPSED.load(Ordering::Acquire)
+       && LAYOUT.get()
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 53f6adb..ebf94a8 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1295,7 +1295,12 @@ declare namespace Phoenix {
+   interface LocalOptions {
+     /// Shown as the sender, "Phoenix" by default.
+     author?: string;
++    /// The sender ID and avatar hash used to draw the local author.
++    authorId?: string;
++    avatar?: string;
+     guildId?: string;
++    /// Whether the local sender is a bot. Defaults to true.
++    bot?: boolean;
+     embeds?: Embed[];
+   }
+ 
+diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
+index 2fe2599..6b3d827 100644
+--- a/crates/runtime/src/discord.rs
++++ b/crates/runtime/src/discord.rs
+@@ -171,7 +171,10 @@ pub enum RequestAction {
+    Drop,
+    Replace(Vec<u8>),
+    /// Answer the request with this status and body instead of sending it.
+-   Respond { status: u16, body: Vec<u8> },
++   Respond {
++      status: u16,
++      body:   Vec<u8>,
++   },
+ }
+ 
+ /// How long a request waits for `onRequest` promises before it is dropped.
+diff --git a/crates/runtime/src/fetch.rs b/crates/runtime/src/fetch.rs
+index 2531bd5..32bc977 100644
+--- a/crates/runtime/src/fetch.rs
++++ b/crates/runtime/src/fetch.rs
+@@ -96,9 +96,7 @@ pub fn send_within(
+          return Ok(response);
+       };
+       let next = resolve(&request.url, location);
+-      if !allowed(&next)
+-         || (request.url.starts_with("https://") && !next.starts_with("https://"))
+-      {
++      if !allowed(&next) || (request.url.starts_with("https://") && !next.starts_with("https://")) {
+          return Err(FetchError::Redirected {
+             url: request.url,
+             to:  next,
+diff --git a/crates/runtime/src/gateway.rs b/crates/runtime/src/gateway.rs
+index 83f27fb..15c605a 100644
+--- a/crates/runtime/src/gateway.rs
++++ b/crates/runtime/src/gateway.rs
+@@ -672,7 +672,6 @@ fn wasm_before(
+    }
+ }
+ 
+-
+ fn after_all(
+    state: &State,
+    owners: u8,
+@@ -739,7 +738,8 @@ unsafe fn run_detour(
+    let Some((id, name)) = name.and_then(|name| Some((gateway.registry.id(name)?, name))) else {
+       if let Some(fallback) = fallback {
+          log::warn!("gateway event without a registry entry, forwarding to original handler");
+-         // SAFETY: `fallback` is the trampoline for the directly hooked handler.
++         // SAFETY: `fallback` is the trampoline for the directly hooked
++         // handler.
+          return unsafe { fallback(store, event, ctx) };
+       }
+       log::error!("gateway event without a registry entry, dropped");
+diff --git a/crates/runtime/src/js/background.rs b/crates/runtime/src/js/background.rs
+index 0cfe7d8..1830513 100644
+--- a/crates/runtime/src/js/background.rs
++++ b/crates/runtime/src/js/background.rs
+@@ -56,9 +56,9 @@ impl Engine {
+                response_object(&ctx, &response).map(|object| Ok(object.into_value()))
+             },
+             Settlement::Discord(Ok(response)) => {
+-               // Discord's reply, so its URLs vouch for a plugin's rewrites as the
+-               // app's own replies do. Not its errors, which quote back whatever
+-               // value the plugin sent.
++               // Discord's reply, so its URLs vouch for a plugin's rewrites as
++               // the app's own replies do. Not its errors, which quote back
++               // whatever value the plugin sent.
+                if (200..300).contains(&response.status) {
+                   saw(&ctx, &Links::scan(&String::from_utf8_lossy(&response.body)));
+                }
+@@ -173,7 +173,9 @@ pub fn after<'js>(
+       }
+    }
+    let (promise, id) = pending(ctx, owner)?;
+-   let due = Instant::now().checked_add(delay).unwrap_or_else(Instant::now);
++   let due = Instant::now()
++      .checked_add(delay)
++      .unwrap_or_else(Instant::now);
+    TIMERS
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+@@ -211,7 +213,11 @@ fn settle_due() {
+                .unwrap_or_else(PoisonError::into_inner)
+                .0
+          },
+-         None => TIMER_WAKE.wait(timers).unwrap_or_else(PoisonError::into_inner),
++         None => {
++            TIMER_WAKE
++               .wait(timers)
++               .unwrap_or_else(PoisonError::into_inner)
++         },
+       };
+    }
+ }
+diff --git a/crates/runtime/src/js/hooks.rs b/crates/runtime/src/js/hooks.rs
+index f43a5d0..130c1e7 100644
+--- a/crates/runtime/src/js/hooks.rs
++++ b/crates/runtime/src/js/hooks.rs
+@@ -146,7 +146,10 @@ impl Engine {
+          let mut replaced = false;
+          for (plugin, function) in hooks {
+             restart_budget(&ctx);
+-            match function.call::<_, Value<'_>>((payload.clone(),)).catch(&ctx) {
++            match function
++               .call::<_, Value<'_>>((payload.clone(),))
++               .catch(&ctx)
++            {
+                Ok(result) if result.as_bool() == Some(false) => {
+                   return gateway::SendAction::Drop;
+                },
+@@ -355,9 +358,7 @@ pub fn gateway_object<'js>(
+    }
+    let object_ctor = ctx.globals().get::<_, Object>("Object")?;
+    add_gateway_send_api(ctx, plugin, &gateway, permissions)?;
+-   object_ctor
+-      .get::<_, Function>("freeze")?
+-      .call((gateway,))
++   object_ctor.get::<_, Function>("freeze")?.call((gateway,))
+ }
+ 
+ pub fn add_gateway_send_api<'js>(
+@@ -371,11 +372,7 @@ pub fn add_gateway_send_api<'js>(
+    let on_send = Function::new(
+       ctx.clone(),
+       move |ctx: Ctx<'js>, op: f64, handler: Function<'js>| {
+-         if !op.is_finite()
+-            || op.fract() != 0.0
+-            || op < 0.0
+-            || op > f64::from(u32::MAX)
+-         {
++         if !op.is_finite() || op.fract() != 0.0 || op < 0.0 || op > f64::from(u32::MAX) {
+             return Err(Exception::throw_type(
+                &ctx,
+                "gateway.onSend expects a non-negative integer opcode",
+@@ -414,7 +411,8 @@ pub fn add_gateway_send_api<'js>(
+          })
+       },
+    )?;
+-   // keep onSend non-enumerable so Object.keys(phoenix.gateway) stays just event handles
++   // keep onSend non-enumerable so Object.keys(phoenix.gateway) stays just
++   // event handles
+    let desc = Object::new(ctx.clone())?;
+    desc.set("value", on_send)?;
+    desc.set("enumerable", false)?;
+@@ -461,7 +459,9 @@ mod tests {
+ 
+    #[test]
+    fn rewrites_mutates_chains_drops_and_cleans_up() {
+-      let _guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++      let _guard = TEST_LOCK
++         .lock()
++         .unwrap_or_else(std::sync::PoisonError::into_inner);
+       let engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+ 
+       // blocked opcodes and bad args throw TypeError
+@@ -471,17 +471,35 @@ mod tests {
+       assert!(run_plugin(&engine, "t", "gateway.onSend(4.5, () => {});").is_err());
+ 
+       // onSend is non-enumerable and gateway stays frozen
+-      assert_eq!(run_plugin(&engine, "t", "return Object.isFrozen(gateway);"), Ok(true));
+       assert_eq!(
+-         run_plugin(&engine, "t", "return Object.keys(gateway).includes('onSend');"),
++         run_plugin(&engine, "t", "return Object.isFrozen(gateway);"),
++         Ok(true)
++      );
++      assert_eq!(
++         run_plugin(
++            &engine,
++            "t",
++            "return Object.keys(gateway).includes('onSend');"
++         ),
+          Ok(false)
+       );
+ 
+       // rewrite + chain + in-place mutation
+-      run_plugin(&engine, "a", "gateway.onSend(4, d => ({ ...d, self_deaf: true }));").unwrap();
+-      run_plugin(&engine, "b", "gateway.onSend(4, d => { d.self_mute = true; });").unwrap();
+-
+-      let frame = r#"{"op":4,"d":{"guild_id":"1","channel_id":"2","self_mute":false,"self_deaf":false}}"#;
++      run_plugin(
++         &engine,
++         "a",
++         "gateway.onSend(4, d => ({ ...d, self_deaf: true }));",
++      )
++      .unwrap();
++      run_plugin(
++         &engine,
++         "b",
++         "gateway.onSend(4, d => { d.self_mute = true; });",
++      )
++      .unwrap();
++
++      let frame =
++         r#"{"op":4,"d":{"guild_id":"1","channel_id":"2","self_mute":false,"self_deaf":false}}"#;
+       match dispatch_send(&engine, 4, frame) {
+          SendAction::Replace(out) => {
+             let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+@@ -494,15 +512,24 @@ mod tests {
+       }
+ 
+       // unmatched op never enters JS
+-      assert_eq!(dispatch_send(&engine, 3, r#"{"op":3,"d":{}}"#), SendAction::Pass);
++      assert_eq!(
++         dispatch_send(&engine, 3, r#"{"op":3,"d":{}}"#),
++         SendAction::Pass
++      );
+ 
+       // pure observer returns Pass
+       run_plugin(&engine, "obs", "gateway.onSend(3, () => {});").unwrap();
+-      assert_eq!(dispatch_send(&engine, 3, r#"{"op":3,"d":{"status":"online"}}"#), SendAction::Pass);
++      assert_eq!(
++         dispatch_send(&engine, 3, r#"{"op":3,"d":{"status":"online"}}"#),
++         SendAction::Pass
++      );
+ 
+       // non-JSON return falls back to Pass instead of stripping d
+       run_plugin(&engine, "bad", "gateway.onSend(3, () => () => {});").unwrap();
+-      assert_eq!(dispatch_send(&engine, 3, r#"{"op":3,"d":{"status":"online"}}"#), SendAction::Pass);
++      assert_eq!(
++         dispatch_send(&engine, 3, r#"{"op":3,"d":{"status":"online"}}"#),
++         SendAction::Pass
++      );
+ 
+       // returning false drops the frame
+       run_plugin(&engine, "dropper", "gateway.onSend(4, () => false);").unwrap();
+@@ -510,11 +537,22 @@ mod tests {
+ 
+       // unload cleans up plugin hooks
+       engine.unload("dropper");
+-      assert!(matches!(dispatch_send(&engine, 4, frame), SendAction::Replace(_)));
++      assert!(matches!(
++         dispatch_send(&engine, 4, frame),
++         SendAction::Replace(_)
++      ));
+ 
+       // remover unregisters one hook
+-      run_plugin(&engine, "rem", "const off = gateway.onSend(4, () => false); off();").unwrap();
+-      assert!(matches!(dispatch_send(&engine, 4, frame), SendAction::Replace(_)));
++      run_plugin(
++         &engine,
++         "rem",
++         "const off = gateway.onSend(4, () => false); off();",
++      )
++      .unwrap();
++      assert!(matches!(
++         dispatch_send(&engine, 4, frame),
++         SendAction::Replace(_)
++      ));
+ 
+       for plugin in ["a", "b", "obs", "bad", "dropper", "rem", "t"] {
+          gateway::forget_send_hooks(plugin);
+diff --git a/crates/runtime/src/js/intercept.rs b/crates/runtime/src/js/intercept.rs
+index 35968ca..1f44008 100644
+--- a/crates/runtime/src/js/intercept.rs
++++ b/crates/runtime/src/js/intercept.rs
+@@ -191,7 +191,8 @@ impl RequestChain {
+          if body_refused(ctx, plugin, &[], &body) {
+             return true;
+          }
+-         self.verdict
++         self
++            .verdict
+             .settle(discord::RequestAction::Respond { status, body });
+          return false;
+       }
+diff --git a/crates/runtime/src/js/messages.rs b/crates/runtime/src/js/messages.rs
+index 8bd0346..e9438b7 100644
+--- a/crates/runtime/src/js/messages.rs
++++ b/crates/runtime/src/js/messages.rs
+@@ -22,15 +22,18 @@ pub fn messages_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+           channel_id: String,
+           content: String,
+           options: rquickjs::function::Opt<Object<'js>>| {
+-            let (author, guild_id, embeds) = match options.0 {
++            let (author, author_id, avatar, guild_id, bot, embeds) = match options.0 {
+                Some(options) => {
+                   (
+                      options.get::<_, Option<String>>("author")?,
++                     options.get::<_, Option<String>>("authorId")?,
++                     options.get::<_, Option<String>>("avatar")?,
+                      options.get::<_, Option<String>>("guildId")?,
++                     options.get::<_, Option<bool>>("bot")?,
+                      options.get::<_, Option<Value<'js>>>("embeds")?,
+                   )
+                },
+-               None => (None, None, None),
++               None => (None, None, None, None, None, None),
+             };
+             let embeds = match embeds {
+                Some(embeds) => {
+@@ -43,9 +46,12 @@ pub fn messages_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+             let embeds = RawValue::from_string(embeds.unwrap_or_else(|| "[]".to_owned()))
+                .map_err(|err| Exception::throw_type(&ctx, &format!("embeds: {err}")))?;
+             let options = local::Options {
+-               author:   author.as_deref().unwrap_or("Phoenix"),
+-               guild_id: guild_id.as_deref(),
+-               embeds:   &embeds,
++               author:    author.as_deref().unwrap_or("Phoenix"),
++               author_id: author_id.as_deref(),
++               avatar:    avatar.as_deref(),
++               guild_id:  guild_id.as_deref(),
++               bot:       bot.unwrap_or(true),
++               embeds:    &embeds,
+             };
+             local::add(&channel_id, &content, &options)
+                .ok_or_else(|| Exception::throw_message(&ctx, "this build has no MESSAGE_CREATE"))
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index 87767ad..8a42344 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -523,7 +523,12 @@ impl Engine {
+          .then_some(source)
+          .ok_or_else(|| Error::Js(format!("the name {CONSOLE} belongs to the debug shell")))
+          .and_then(|source| {
+-            if let Some(min) = loaded.header.min_sunbird.as_deref().filter(|min| outdated(min)) {
++            if let Some(min) = loaded
++               .header
++               .min_sunbird
++               .as_deref()
++               .filter(|min| outdated(min))
++            {
+                return Err(Error::Js(format!(
+                   "needs Sunbird {min}, update Sunbird first"
+                )));
+@@ -809,9 +814,7 @@ impl Engine {
+          })
+       });
+       let path = state().choices_path();
+-      let write = || -> std::io::Result<()> {
+-         crate::atomic_file::write_if_changed(&path, &json?)
+-      };
++      let write = || -> std::io::Result<()> { crate::atomic_file::write_if_changed(&path, &json?) };
+       if let Err(err) = write() {
+          log::error!("{}: {err}", path.display());
+       }
+@@ -942,8 +945,9 @@ pub fn restart_budget(ctx: &Ctx<'_>) {
+    }
+ }
+ 
+-/// One handle per live registry entry, frozen by [`lockdown()`]. Plugins compare
+-/// nothing and parse nothing, the runtime recognizes a handle by identity.
++/// One handle per live registry entry, frozen by [`lockdown()`]. Plugins
++/// compare nothing and parse nothing, the runtime recognizes a handle by
++/// identity.
+ fn registry<'js>(
+    ctx: &Ctx<'js>,
+    events: &GatewayRegistry,
+@@ -1090,7 +1094,11 @@ fn api<'js>(
+       Function::new(ctx.clone(), move |ctx: Ctx<'js>, ms: f64| {
+          /// An hour, past which a plugin is waiting on something else.
+          const MAX_MS: f64 = 3_600_000.0;
+-         let ms = if ms.is_finite() { ms.clamp(0.0, MAX_MS) } else { 0.0 };
++         let ms = if ms.is_finite() {
++            ms.clamp(0.0, MAX_MS)
++         } else {
++            0.0
++         };
+          crate::js::background::after(&ctx, &owner, Duration::from_secs_f64(ms / 1000.0))
+       })?,
+    )?;
+@@ -1280,14 +1288,19 @@ mod tests {
+       let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+       let source = "// @platform unknown\nthrow new Error('unsupported code ran');";
+       engine.install("p", source.to_owned(), true).unwrap();
+-      assert!(matches!(engine.set_enabled("p", true), Err(crate::ToggleError::Unsupported)));
++      assert!(matches!(
++         engine.set_enabled("p", true),
++         Err(crate::ToggleError::Unsupported)
++      ));
+       engine.reload("p");
+       let info = engine.plugins().pop().unwrap();
+       assert!(!info.state.supported());
+       assert!(!info.state.is_on());
+       assert!(info.state.error().is_none());
+ 
+-      engine.plugins.insert("p".to_owned(), loaded(PluginState::Off));
++      engine
++         .plugins
++         .insert("p".to_owned(), loaded(PluginState::Off));
+       engine.install("p", source.to_owned(), true).unwrap();
+       assert!(!engine.plugins["p"].state.supported());
+       engine
+diff --git a/crates/runtime/src/js/settings.rs b/crates/runtime/src/js/settings.rs
+index 07ff3b1..a89e017 100644
+--- a/crates/runtime/src/js/settings.rs
++++ b/crates/runtime/src/js/settings.rs
+@@ -59,7 +59,10 @@ impl Engine {
+                .get(plugin)
+                .and_then(|list| list.iter().find(|definition| definition.key == key))
+                .and_then(|definition| {
+-                  Some((definition.on_change.clone()?, definition.kind.current(Some(&value))))
++                  Some((
++                     definition.on_change.clone()?,
++                     definition.kind.current(Some(&value)),
++                  ))
+                });
+             registry
+                .chosen
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 33a1a22..b91b735 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -91,9 +91,9 @@ pub use platform::{
+    MenuTarget,
+    MountSlot,
+    Notice,
++   PageControl,
+    PageEvent,
+    PageKind,
+-   PageControl,
+    PageNode,
+    PageSpec,
+    PanelButtonSpec,
+@@ -120,7 +120,6 @@ pub use platform::{
+    WasmGifAction,
+    WasmTab,
+ };
+-
+ pub use plugin_platform::PluginPlatform;
+ 
+ #[derive(Debug, flub::Error)]
+@@ -272,8 +271,11 @@ pub const WASM_MAGIC: &[u8] = b"\0asm";
+ 
+ #[derive(Clone, Debug)]
+ pub enum PluginState {
+-   /// Preserve the user's switch if an update makes this plugin compatible again.
+-   Unsupported { requested: bool },
++   /// Preserve the user's switch if an update makes this plugin compatible
++   /// again.
++   Unsupported {
++      requested: bool,
++   },
+    Off,
+    On,
+    /// On, and its last load threw.
+@@ -356,7 +358,10 @@ impl From<&str> for Header {
+             "version" => header.version = Some(value.to_owned()),
+             "author" => header.author = Some(value.to_owned()),
+             "platform" => {
+-               let targets = value.split(',').map(|target| target.trim().to_owned()).collect();
++               let targets = value
++                  .split(',')
++                  .map(|target| target.trim().to_owned())
++                  .collect();
+                header.platform = PluginPlatform::AnyOf(targets);
+             },
+             "enabled" => header.default_off = value == "false",
+diff --git a/crates/runtime/src/local.rs b/crates/runtime/src/local.rs
+index 0ad9576..4a32e34 100644
+--- a/crates/runtime/src/local.rs
++++ b/crates/runtime/src/local.rs
+@@ -24,11 +24,11 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+ 
+ #[derive(Serialize)]
+ struct Author<'a> {
+-   id:            &'static str,
++   id:            &'a str,
+    username:      &'a str,
+    global_name:   &'a str,
+    discriminator: &'static str,
+-   avatar:        Option<()>,
++   avatar:        Option<&'a str>,
+    bot:           bool,
+    public_flags:  u32,
+ }
+@@ -65,10 +65,13 @@ struct Deleted<'a> {
+ 
+ /// Who a local message shows as, and where.
+ pub struct Options<'a> {
+-   pub author:   &'a str,
+-   pub guild_id: Option<&'a str>,
++   pub author:    &'a str,
++   pub author_id: Option<&'a str>,
++   pub avatar:    Option<&'a str>,
++   pub guild_id:  Option<&'a str>,
++   pub bot:       bool,
+    /// A JSON array of embed objects.
+-   pub embeds:   &'a RawValue,
++   pub embeds:    &'a RawValue,
+ }
+ 
+ /// Shows `content` in `channel_id` as an ephemeral message from `author` and
+@@ -102,12 +105,12 @@ pub fn add(channel_id: &str, content: &str, options: &Options<'_>) -> Option<Str
+       timestamp: &timestamp,
+       edited_timestamp: None,
+       author: Author {
+-         id:            "0",
++         id:            options.author_id.unwrap_or("0"),
+          username:      options.author,
+          global_name:   options.author,
+          discriminator: "0000",
+-         avatar:        None,
+-         bot:           true,
++         avatar:        options.avatar,
++         bot:           options.bot,
+          public_flags:  0,
+       },
+    };
+diff --git a/crates/runtime/src/markup.rs b/crates/runtime/src/markup.rs
+index d5ed639..d7a1524 100644
+--- a/crates/runtime/src/markup.rs
++++ b/crates/runtime/src/markup.rs
+@@ -45,9 +45,7 @@ impl Emoji {
+    #[must_use]
+    pub fn url(&self, px: u32) -> Option<String> {
+       match self {
+-         Self::Custom {
+-            id, animated, ..
+-         } => {
++         Self::Custom { id, animated, .. } => {
+             let ext = if *animated { "gif" } else { "png" };
+             Some(format!(
+                "https://cdn.discordapp.com/emojis/{id}.{ext}?size={px}"
+@@ -202,7 +200,11 @@ pub fn parse(text: &str) -> Markup {
+       };
+       let before = rest[..start].trim_end_matches(' ');
+       if !before.is_empty() {
+-         prose(before.strip_suffix('\n').unwrap_or(before), &mut quoted, &mut blocks);
++         prose(
++            before.strip_suffix('\n').unwrap_or(before),
++            &mut quoted,
++            &mut blocks,
++         );
+       }
+       blocks.push(Block::Code {
+          text:  body.to_owned(),
+@@ -548,8 +550,12 @@ fn bare_link(text: &str, at: usize, to: usize) -> Option<usize> {
+    if at > 0 && text.as_bytes()[at - 1].is_ascii_alphanumeric() {
+       return None;
+    }
+-   let end = rest.find(|c: char| c.is_whitespace() || c == '<').unwrap_or(rest.len());
+-   let len = rest[..end].trim_end_matches(['.', ',', ':', ';', '!', '?', ')', '"', '\'']).len();
++   let end = rest
++      .find(|c: char| c.is_whitespace() || c == '<')
++      .unwrap_or(rest.len());
++   let len = rest[..end]
++      .trim_end_matches(['.', ',', ':', ';', '!', '?', ')', '"', '\''])
++      .len();
+    (len > scheme).then_some(len)
+ }
+ 
+@@ -582,7 +588,9 @@ fn token(text: &str) -> Option<(usize, Token<'_>)> {
+    let item = if let Some(id) = inner.strip_prefix("@&") {
+       Item::Mention(Mention::Role(snowflake(id)?))
+    } else if let Some(id) = inner.strip_prefix('@') {
+-      Item::Mention(Mention::User(snowflake(id.strip_prefix('!').unwrap_or(id))?))
++      Item::Mention(Mention::User(snowflake(
++         id.strip_prefix('!').unwrap_or(id),
++      )?))
+    } else if let Some(id) = inner.strip_prefix('#') {
+       Item::Mention(Mention::Channel(snowflake(id)?))
+    } else if let Some((animated, emoji)) = inner
+@@ -803,7 +811,10 @@ impl Names {
+             )
+          },
+          Mention::Role(id) => {
+-            let name = self.roles.get(&id).map_or("deleted-role", |role| role.name.as_str());
++            let name = self
++               .roles
++               .get(&id)
++               .map_or("deleted-role", |role| role.name.as_str());
+             // `@everyone` is a role named with its `@`.
+             if name.starts_with('@') {
+                name.to_owned()
+@@ -845,10 +856,13 @@ impl Names {
+       if !users.is_empty() {
+          let marks = vec!["?"; users.len()].join(",");
+          let sql = format!(
+-            "SELECT k, json_extract(CAST(v AS TEXT), '$.global_name'), \
+-             json_extract(CAST(v AS TEXT), '$.username') FROM users WHERE k IN ({marks})"
++            "SELECT k, json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS \
++             TEXT), '$.username') FROM users WHERE k IN ({marks})"
+          );
+-         let keys = users.iter().map(|id| format!("{id:020}")).collect::<Vec<_>>();
++         let keys = users
++            .iter()
++            .map(|id| format!("{id:020}"))
++            .collect::<Vec<_>>();
+          for row in rows(database, &sql, &keys) {
+             if let Some(id) = text(row.first()).and_then(|key| key.parse().ok())
+                && let Some(name) = text(row.get(1)).or_else(|| text(row.get(2)))
+@@ -880,7 +894,8 @@ impl Names {
+             .iter()
+             .any(|mention| matches!(mention, Mention::Role(_)))
+       {
+-         let sql = "SELECT json_extract(CAST(v AS TEXT), '$.roles') FROM guilds WHERE k = ? LIMIT 1";
++         let sql =
++            "SELECT json_extract(CAST(v AS TEXT), '$.roles') FROM guilds WHERE k = ? LIMIT 1";
+          let roles = rows(database, sql, &[format!("{guild:020}")])
+             .first()
+             .and_then(|row| text(row.first()))
+@@ -914,7 +929,8 @@ impl Names {
+             });
+          }
+       }
+-      let sql = "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1";
++      let sql =
++         "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1";
+       for mention in mentions.iter().take(CHANNELS) {
+          if let Mention::Channel(id) = *mention
+             && let Some(name) = rows(database, sql, &[format!("%:{id:020}")])
+@@ -1012,7 +1028,11 @@ const fn civil(days: i64) -> (i64, usize, i64) {
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+-   #[expect(clippy::cast_sign_loss, clippy::cast_possible_truncation, reason = "1 to 12")]
++   #[expect(
++      clippy::cast_sign_loss,
++      clippy::cast_possible_truncation,
++      reason = "1 to 12"
++   )]
+    (
+       yoe + era * 400 + if month <= 2 { 1 } else { 0 },
+       month as usize,
+@@ -1122,7 +1142,11 @@ fn relative(secs: i64, now: i64) -> String {
+       27_648_000..47_347_200 => "a year".to_owned(),
+       _ => format!("{} years", round(365 * DAY)),
+    };
+-   if delta >= 0 { format!("in {text}") } else { format!("{text} ago") }
++   if delta >= 0 {
++      format!("in {text}")
++   } else {
++      format!("{text} ago")
++   }
+ }
+ 
+ /// Seconds east of UTC in the local time zone at `secs`, 0 where unknown.
+@@ -1153,7 +1177,10 @@ pub fn utc_offset(at: u64) -> Option<i32> {
+    if unsafe { libc::localtime_r(&raw const secs, &raw mut tm) }.is_null() {
+       return None;
+    }
+-   #[allow(clippy::useless_conversion, reason = "`c_long` is 32 bits on armv7 and 64 elsewhere")]
++   #[allow(
++      clippy::useless_conversion,
++      reason = "`c_long` is 32 bits on armv7 and 64 elsewhere"
++   )]
+    i32::try_from(tm.tm_gmtoff).ok()
+ }
+ 
+@@ -1238,10 +1265,12 @@ pub enum Server {
+ #[must_use]
+ pub fn names_for(markup: &Markup, id: u64, server: Server) -> Names {
+    let mentions = markup.mentions();
+-   if !mentions
+-      .iter()
+-      .any(|mention| matches!(mention, Mention::User(_) | Mention::Channel(_) | Mention::Role(_)))
+-   {
++   if !mentions.iter().any(|mention| {
++      matches!(
++         mention,
++         Mention::User(_) | Mention::Channel(_) | Mention::Role(_)
++      )
++   }) {
+       return Names::default();
+    }
+    let Some(database) = crate::state().and_then(|state| store::database(&state.files_dir()).ok())
+@@ -1286,8 +1315,22 @@ fn hour12_locale(locale: &str) -> bool {
+    }
+    matches!(
+       tag.as_str(),
+-      "en_US" | "en_CA" | "en_AU" | "en_NZ" | "en_IN" | "en_PH" | "es_US" | "es_MX" | "hi_IN"
+-         | "ar_EG" | "ar_SA" | "ko_KR" | "zh_TW" | "bn_BD" | "ur_PK" | "fil_PH"
++      "en_US"
++         | "en_CA"
++         | "en_AU"
++         | "en_NZ"
++         | "en_IN"
++         | "en_PH"
++         | "es_US"
++         | "es_MX"
++         | "hi_IN"
++         | "ar_EG"
++         | "ar_SA"
++         | "ko_KR"
++         | "zh_TW"
++         | "bn_BD"
++         | "ur_PK"
++         | "fil_PH"
+    ) || tag == "en"
+ }
+ 
+@@ -1475,16 +1518,31 @@ mod tests {
+       assert_eq!(show("<t:1765000000:D>"), "December 6, 2025");
+       assert_eq!(show("<t:1764996400:R>"), "an hour ago");
+       assert_eq!(show("<t:1765172800:R>"), "in 2 days");
+-      assert_eq!(show("<t:1:x> <t:> <t:99999999999999999>"), "<t:1:x> <t:> <t:99999999999999999>");
++      assert_eq!(
++         show("<t:1:x> <t:> <t:99999999999999999>"),
++         "<t:1:x> <t:> <t:99999999999999999>"
++      );
+       let clock = Clock::utc(false);
+-      assert_eq!(clock.format(1_765_000_000, TimeStyle::ShortTime, NOW), "05:46");
+-      assert_eq!(clock.format(1_765_043_200, TimeStyle::LongTime, NOW), "17:46:40");
++      assert_eq!(
++         clock.format(1_765_000_000, TimeStyle::ShortTime, NOW),
++         "05:46"
++      );
++      assert_eq!(
++         clock.format(1_765_043_200, TimeStyle::LongTime, NOW),
++         "17:46:40"
++      );
+       let east = Clock {
+          hour12: true,
+          offset: |_| 3600,
+       };
+-      assert_eq!(east.format(1_765_000_000, TimeStyle::ShortTime, NOW), "6:46 AM");
+-      assert_eq!(Clock::utc(true).format(1_765_022_000, TimeStyle::ShortTime, NOW), "11:53 AM");
++      assert_eq!(
++         east.format(1_765_000_000, TimeStyle::ShortTime, NOW),
++         "6:46 AM"
++      );
++      assert_eq!(
++         Clock::utc(true).format(1_765_022_000, TimeStyle::ShortTime, NOW),
++         "11:53 AM"
++      );
+       assert_eq!(
+          Clock::utc(true).format(1_765_022_000 + 3600, TimeStyle::ShortTime, NOW),
+          "12:53 PM"
+@@ -1498,7 +1556,10 @@ mod tests {
+    #[test]
+    fn other_tokens() {
+       assert_eq!(show("</ban user:789>"), "/ban user");
+-      assert_eq!(show("<id:customize> <id:nope>"), "Channels & Roles <id:nope>");
++      assert_eq!(
++         show("<id:customize> <id:nope>"),
++         "Channels & Roles <id:nope>"
++      );
+       assert_eq!(spans("<https://example.com/a>"), vec![text(
+          "https://example.com/a",
+          Style::LINK
+@@ -1560,7 +1621,10 @@ mod tests {
+          text("https://example.com/a?b=1", Style::LINK),
+          text(", ok", Style::default()),
+       ]);
+-      assert_eq!(spans("xhttps://a.b"), vec![text("xhttps://a.b", Style::default())]);
++      assert_eq!(spans("xhttps://a.b"), vec![text(
++         "xhttps://a.b",
++         Style::default()
++      )]);
+    }
+ 
+    #[test]
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index bbc8fde..d40a8fe 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -11,14 +11,14 @@ use std::{
+ };
+ 
+ use phoenix_hook::image::Image;
+-use serde::{
+-   Deserialize,
+-   Serialize,
+-};
+ use rquickjs::{
+    Ctx,
+    Object,
+ };
++use serde::{
++   Deserialize,
++   Serialize,
++};
+ 
+ use crate::{
+    account::FrontAccount,
+@@ -76,12 +76,13 @@ pub struct ButtonSpec {
+    /// Drawn in the accent tint, like a toggle that is on.
+    pub active:   bool,
+    pub disabled: bool,
+-   /// Rows the button opens as a dropdown instead of sending `press`, from the node's `toggle`
+-   /// children. Only the GIF picker draws them.
++   /// Rows the button opens as a dropdown instead of sending `press`, from the
++   /// node's `toggle` children. Only the GIF picker draws them.
+    pub menu:     Vec<MenuEntry>,
+ }
+ 
+-/// A row in a mounted button's dropdown, sending `toggled` to `tag` when pressed.
++/// A row in a mounted button's dropdown, sending `toggled` to `tag` when
++/// pressed.
+ #[derive(Clone, Debug)]
+ pub struct MenuEntry {
+    pub label: String,
+@@ -141,7 +142,8 @@ pub enum Tweak {
+    StayAfterForward,
+    /// Stops F1 from opening Discord's help page.
+    NoF1,
+-   /// Pressing a mention of a user Discord has not loaded fetches their profile.
++   /// Pressing a mention of a user Discord has not loaded fetches their
++   /// profile.
+    OpenUnloadedUsers,
+    /// Every reaction added goes out as a super reaction.
+    SuperReactions,
+@@ -268,7 +270,11 @@ impl Rendered {
+    /// The pieces' text as one run, for places that draw one.
+    #[must_use]
+    pub fn text(&self) -> String {
+-      self.pieces.iter().map(|piece| piece.text.as_str()).collect()
++      self
++         .pieces
++         .iter()
++         .map(|piece| piece.text.as_str())
++         .collect()
+    }
+ 
+    /// The first piece's color, for places that draw one run.
+@@ -320,6 +326,18 @@ pub struct PageSpec {
+    pub dialog: Option<DialogSpec>,
+ }
+ 
++impl PageSpec {
++   /// Whether a page fits the desktop server workspace.
++   #[must_use]
++   pub fn valid_server_layout(&self) -> bool {
++      match self.root.children.as_slice() {
++         [_, _] => true,
++         [_, header, _] | [_, header, _, _] => matches!(header.children.len(), 3 | 4),
++         _ => false,
++      }
++   }
++}
++
+ /// What makes a page a dialog.
+ #[derive(Clone, Debug)]
+ pub struct DialogSpec {
+@@ -908,6 +926,11 @@ pub trait Platform: Sync {
+       Err(UiRefusal::NotOnThisPlatform)
+    }
+ 
++   /// Shows a local server in the workspace, with events delivered as for a page.
++   fn open_server(&self, _id: u64, _page: &PageSpec) -> Result<(), UiRefusal> {
++      Err(UiRefusal::NotOnThisPlatform)
++   }
++
+    /// Redraws open page `id` from `page`.
+    fn update_page(&self, _id: u64, _page: &PageSpec) {}
+ 
+@@ -948,7 +971,8 @@ pub trait Platform: Sync {
+ 
+    fn let_go(&self, _holding: Holding) {}
+ 
+-   /// Turns double taps on messages on or off. On, each reaches [`crate::wasm_double_tap`].
++   /// Turns double taps on messages on or off. On, each reaches
++   /// [`crate::wasm_double_tap`].
+    fn double_taps(&self, _on: bool) -> Result<(), UiRefusal> {
+       Err(UiRefusal::NotOnThisPlatform)
+    }
+@@ -961,7 +985,8 @@ pub trait Platform: Sync {
+       Err(LookError::NotOnThisPlatform)
+    }
+ 
+-   /// Shows `look` until [`Self::drop_look`] with the same `id`, or a newer look of its kind.
++   /// Shows `look` until [`Self::drop_look`] with the same `id`, or a newer
++   /// look of its kind.
+    fn set_look(&self, _id: u64, _look: &Look) -> Result<(), LookError> {
+       Err(LookError::NotOnThisPlatform)
+    }
+diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
+index ef89564..46d6a15 100644
+--- a/crates/runtime/src/remote.rs
++++ b/crates/runtime/src/remote.rs
+@@ -58,7 +58,8 @@ const MAX_BODY: usize = 4 << 20;
+ const MAX_EVENTS_LOG: usize = 256;
+ 
+ static SHELL: Mutex<Shell> = Mutex::new(Shell::Off);
+-/// Trace producers read this on every event, so keep the disabled path lock-free.
++/// Trace producers read this on every event, so keep the disabled path
++/// lock-free.
+ static ENABLED: AtomicBool = AtomicBool::new(false);
+ 
+ static EVENTS: Ring = Ring::new(MAX_EVENTS_LOG);
+@@ -681,8 +682,8 @@ fn dispatch(req: &Request) -> Reply {
+             "endpoints: GET /status, GET /plugins, POST /plugins/reload-all, GET|PUT|DELETE \
+              /plugins/<name>, POST /plugins/<name>/{{reload,enable,disable,setting,press}}, GET \
+              /catalog, POST /catalog/{{refresh,install}}, GET /update, POST \
+-             /update/{{check,apply}}, POST /eval, POST /complete, GET /logs, GET /events[?match=&limit=], GET \
+-             /http[/<id>], POST /clear{routes}"
++             /update/{{check,apply}}, POST /eval, POST /complete, GET /logs, GET \
++             /events[?match=&limit=], GET /http[/<id>], POST /clear{routes}"
+          );
+          err("404 Not Found", &help)
+       },
+@@ -697,14 +698,18 @@ fn complete(body: &[u8]) -> Reply {
+    let path = std::str::from_utf8(body).unwrap_or_default().trim();
+    let name = |part: &str| {
+       part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$')
+-         && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
++         && part
++            .chars()
++            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    };
+    if !path.is_empty() && !path.split('.').all(name) {
+       return err("400 Bad Request", "completions take a dotted path");
+    }
+    let base = if path.is_empty() { "globalThis" } else { path };
+    let code = format!(
+-      "(() => {{ const names = new Set(); for (let at = {base}; at != null; at =        Object.getPrototypeOf(at)) for (const name of Object.getOwnPropertyNames(at))        names.add(name); return JSON.stringify([...names]); }})()"
++      "(() => {{ const names = new Set(); for (let at = {base}; at != null; at =        \
++       Object.getPrototypeOf(at)) for (const name of Object.getOwnPropertyNames(at))        \
++       names.add(name); return JSON.stringify([...names]); }})()"
+    );
+    let names = crate::engine()
+       .and_then(|engine| engine.evaluate(&code).ok())
+diff --git a/crates/runtime/src/store.rs b/crates/runtime/src/store.rs
+index 1cdf3c0..11c92ad 100644
+--- a/crates/runtime/src/store.rs
++++ b/crates/runtime/src/store.rs
+@@ -178,7 +178,10 @@ pub fn current_user(files: &Path) -> Option<u64> {
+    if known.is_some() {
+       return known;
+    }
+-   let id = match serde_json::from_str::<Me>(&meta(&database, "me").ok()??).ok()?.id {
++   let id = match serde_json::from_str::<Me>(&meta(&database, "me").ok()??)
++      .ok()?
++      .id
++   {
+       serde_json::Value::String(text) => text.parse().ok()?,
+       other => other.as_u64()?,
+    };
+diff --git a/crates/runtime/src/traffic.rs b/crates/runtime/src/traffic.rs
+index ef0cdc6..51282f7 100644
+--- a/crates/runtime/src/traffic.rs
++++ b/crates/runtime/src/traffic.rs
+@@ -54,7 +54,12 @@ struct Exchange {
+ }
+ 
+ /// Headers whose values are credentials, matched without case.
+-const CREDENTIALS: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "set-cookie"];
++const CREDENTIALS: [&str; 4] = [
++   "authorization",
++   "proxy-authorization",
++   "cookie",
++   "set-cookie",
++];
+ const MASKED: &str = "[redacted]";
+ 
+ /// A header as `[name, value]`, a credential's value masked.
+diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
+index 2d714f3..430c470 100644
+--- a/crates/runtime/src/update.rs
++++ b/crates/runtime/src/update.rs
+@@ -337,14 +337,14 @@ fn offered(loader: &str, running: &str, channel: Channel, updates: &LoaderUpdate
+ 
+ #[derive(serde::Deserialize)]
+ pub(crate) struct Site {
+-   loader:        String,
++   loader:          String,
+    #[serde(default)]
+-   loader_crcs:   BTreeMap<String, u32>,
++   loader_crcs:     BTreeMap<String, u32>,
+    #[serde(default)]
+-   launcher_crcs: BTreeMap<String, u32>,
+-   plugins:       BTreeMap<String, u32>,
++   launcher_crcs:   BTreeMap<String, u32>,
++   plugins:         BTreeMap<String, u32>,
+    #[serde(default)]
+-   wasm_plugins:  BTreeMap<String, u32>,
++   wasm_plugins:    BTreeMap<String, u32>,
+    /// Discord builds this loader no longer runs on, and the older release
+    /// the launchers install for each (`web/tools/bundle-plugins.ts`).
+    #[serde(default)]
+@@ -609,7 +609,11 @@ pub fn install_listed(name: &str) -> Result<crate::installer::Installed, crate::
+       .iter()
+       .any(|plugin| plugin.name == name && plugin.format == Format::Wasm));
+    let format = if wasm { Format::Wasm } else { Format::Js };
+-   crate::install(&format!("{}plugins/{name}.{}", assets(), format.extension()))
++   crate::install(&format!(
++      "{}plugins/{name}.{}",
++      assets(),
++      format.extension()
++   ))
+ }
+ 
+ /// Installs `item` from the catalog that lists it: the site's, or the
+@@ -1394,8 +1398,8 @@ mod tests {
+          .duration_since(std::time::UNIX_EPOCH)
+          .unwrap()
+          .as_nanos();
+-      let home = std::env::temp_dir()
+-         .join(format!("sunbird-stage-{}-{stamp}-{n}", std::process::id()));
++      let home =
++         std::env::temp_dir().join(format!("sunbird-stage-{}-{stamp}-{n}", std::process::id()));
+       fs::create_dir_all(home.join(STAGED)).unwrap();
+       home
+    }
+diff --git a/crates/runtime/src/wasm/actions.rs b/crates/runtime/src/wasm/actions.rs
+index 3a4824e..7b4f300 100644
+--- a/crates/runtime/src/wasm/actions.rs
++++ b/crates/runtime/src/wasm/actions.rs
+@@ -177,7 +177,7 @@ impl Guest {
+       };
+       platform.gif_action_added(&action).map_err(refusal)?;
+       lock(&GIF_REGISTRATIONS).push(Registration {
+-         id:      action.id,
++         id: action.id,
+          session: self.session.clone(),
+          tag,
+       });
+@@ -376,7 +376,9 @@ pub fn menu_asked(id: u64, target: MenuTarget, on: u64) -> Option<bool> {
+       let Some(handler) = exports.menu.as_ref() else {
+          return Ok(false);
+       };
+-      handler.call_menu_action_visible(accessor, tag, target, on).await
++      handler
++         .call_menu_action_visible(accessor, tag, target, on)
++         .await
+    })
+ }
+ 
+diff --git a/crates/runtime/src/wasm/bindings.rs b/crates/runtime/src/wasm/bindings.rs
+index 28f6fa4..502d5c7 100644
+--- a/crates/runtime/src/wasm/bindings.rs
++++ b/crates/runtime/src/wasm/bindings.rs
+@@ -6,6 +6,8 @@ wasmtime::component::bindgen!({
+       "sunbird:plugin/entities.[method]message.json": trappable,
+       "sunbird:plugin/gateway.[method]payload.json": trappable,
+       "sunbird:plugin/gateway-send.intercept": trappable,
++      "sunbird:plugin/messages.add-local": trappable,
++      "sunbird:plugin/messages.delete-local": trappable,
+       "sunbird:plugin/messages.hook-send": trappable,
+       "sunbird:plugin/messages.hook-emoji-picks": trappable,
+       "sunbird:plugin/messages.hook-sticker-picks": trappable,
+diff --git a/crates/runtime/src/wasm/endpoint.rs b/crates/runtime/src/wasm/endpoint.rs
+index dbc93f0..434c030 100644
+--- a/crates/runtime/src/wasm/endpoint.rs
++++ b/crates/runtime/src/wasm/endpoint.rs
+@@ -95,15 +95,21 @@ impl Parts {
+                ..Self::channel(id(channel))
+             })
+          },
+-         ["channels", channel, "messages", message, "reactions", _, "@me"] => {
++         [
++            "channels",
++            channel,
++            "messages",
++            message,
++            "reactions",
++            _,
++            "@me",
++         ] => {
+             (Known::Reaction, Self {
+                message: id(message),
+                ..Self::channel(id(channel))
+             })
+          },
+-         ["channels", channel, "attachments"] => {
+-            (Known::Attachments, Self::channel(id(channel)))
+-         },
++         ["channels", channel, "attachments"] => (Known::Attachments, Self::channel(id(channel))),
+          ["channels", channel, "typing"] => (Known::Typing, Self::channel(id(channel))),
+          ["guilds", guild, "messages", "search"]
+          | ["guilds", guild, "messages", "search", "tabs"] => {
+@@ -175,7 +181,9 @@ pub fn is(endpoint: &Endpoint, path: &str) -> bool {
+                .is_none_or(|suffix| bare.ends_with(suffix))
+       },
+       Endpoint::Named(name) => {
+-         Parts::of(bare, None).endpoint.is_some_and(|parsed| Ok(parsed) == name.parse())
++         Parts::of(bare, None)
++            .endpoint
++            .is_some_and(|parsed| Ok(parsed) == name.parse())
+       },
+    }
+ }
+diff --git a/crates/runtime/src/wasm/entities.rs b/crates/runtime/src/wasm/entities.rs
+index 59aaa9c..3a41dd8 100644
+--- a/crates/runtime/src/wasm/entities.rs
++++ b/crates/runtime/src/wasm/entities.rs
+@@ -281,12 +281,15 @@ impl Entity {
+                      .into_iter()
+                      .flatten()
+                      .map(|(name, tab)| {
+-                        let inner = tab
+-                           .get("messages")
+-                           .and_then(Json::as_array)
+-                           .map_or_else(Vec::new, |list| {
+-                              list.iter().map(|item| item.as_array().map(Vec::len)).collect()
+-                           });
++                        let inner = tab.get("messages").and_then(Json::as_array).map_or_else(
++                           Vec::new,
++                           |list| {
++                              list
++                                 .iter()
++                                 .map(|item| item.as_array().map(Vec::len))
++                                 .collect()
++                           },
++                        );
+                         (name.clone(), inner)
+                      })
+                      .collect(),
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 31c7b17..31562f0 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -44,7 +44,6 @@ use wasmtime::component::{
+ 
+ use crate::{
+    ButtonSpec,
+-   Picker,
+    Choice,
+    Chosen,
+    Control,
+@@ -56,6 +55,7 @@ use crate::{
+    PageControl,
+    PanelButtonSpec,
+    PanelSpec,
++   Picker,
+    ProgressSpec,
+    Setting,
+    ShortcutSpec,
+@@ -303,11 +303,7 @@ impl Writer {
+                stored.writing = false;
+                break;
+             }
+-            stored
+-               .values
+-               .as_ref()
+-               .map(serde_json::to_vec)
+-               .transpose()
++            stored.values.as_ref().map(serde_json::to_vec).transpose()
+          };
+          let written = match bytes {
+             Ok(Some(bytes)) => crate::atomic_file::replace(&plugin.storage, &bytes),
+@@ -421,7 +417,8 @@ pub fn value_of(chosen: &Chosen) -> settings::Value {
+       Chosen::Switch(on) => settings::Value::Switch(*on),
+       Chosen::Number(number) => settings::Value::Number(*number),
+       Chosen::Text(text) => settings::Value::Text(text.clone()),
+-      // WIT has no multiselect, so a list here was saved by a JS plugin of the same name.
++      // WIT has no multiselect, so a list here was saved by a JS plugin of the
++      // same name.
+       Chosen::List(_) => settings::Value::None,
+    }
+ }
+@@ -830,7 +827,7 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
+          let payload = accessor.with(|mut access| {
+             access.get().table.push(Payload {
+                lease: lease.clone(),
+-               name: name.to_owned(),
++               name:  name.to_owned(),
+             })
+          })?;
+          let borrowed = Resource::new_borrow(payload.rep());
+@@ -850,14 +847,22 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
+       let before = accepted.as_deref().unwrap_or(json);
+       if verdict.is_some() {
+          match written(&doc.parsed) {
+-            None => log::warn!("[{}] dropped a rewrite nested too deep", session.shared.name),
++            None => {
++               log::warn!(
++                  "[{}] dropped a rewrite nested too deep",
++                  session.shared.name
++               )
++            },
+             Some(text) => {
+                let Some(host) = vouched.gateway_added(&session.shared.permissions, before, &text)
+                else {
+                   accepted = Some(text);
+                   continue;
+                };
+-               log::warn!("[{}] dropped a rewrite adding {host:?}", session.shared.name);
++               log::warn!(
++                  "[{}] dropped a rewrite adding {host:?}",
++                  session.shared.name
++               );
+             },
+          }
+       }
+@@ -993,6 +998,36 @@ impl Drop for SendHook {
+ }
+ 
+ impl messages::Host for Guest {
++   fn add_local(
++      &mut self,
++      channel_id: String,
++      content: String,
++      author: String,
++      author_id: Option<String>,
++      avatar: Option<String>,
++      guild_id: Option<String>,
++      bot: bool,
++      embeds: String,
++   ) -> wasmtime::Result<Option<String>> {
++      let embeds = RawValue::from_string(embeds)?;
++      Ok(crate::local::add(
++         &channel_id,
++         &content,
++         &crate::local::Options {
++            author: &author,
++            author_id: author_id.as_deref(),
++            avatar: avatar.as_deref(),
++            guild_id: guild_id.as_deref(),
++            bot,
++            embeds: &embeds,
++         },
++      ))
++   }
++
++   fn delete_local(&mut self, channel_id: String, id: String) -> wasmtime::Result<bool> {
++      Ok(crate::local::delete(&channel_id, &id))
++   }
++
+    fn hook_send(&mut self, tag: u32) -> wasmtime::Result<Resource<SendHook>> {
+       let id = next_id();
+       lock(&SENDS).push(Outgoing {
+@@ -1053,7 +1088,10 @@ pub fn on_send(text: String, channel: Option<&str>) -> Option<String> {
+          Some(SendVerdict::Replace(text)) => {
+             let (before, after) = (Links::scan(&current), Links::scan(&text));
+             if let Some(host) = session.shared.permissions.added(&before, &after, |_| false) {
+-               log::warn!("[{}] dropped a send rewrite adding {host:?}", session.shared.name);
++               log::warn!(
++                  "[{}] dropped a send rewrite adding {host:?}",
++                  session.shared.name
++               );
+                continue;
+             }
+             current = text;
+@@ -1125,10 +1163,15 @@ pub(crate) fn intercept_gateway_send(hooks: &[WasmSend], op: u32, frame: &str) -
+          Some(FrameVerdict::Drop) => return SendAction::Drop,
+          Some(FrameVerdict::Replace(d)) => {
+             let Ok(d) = RawValue::from_string(d) else {
+-               log::warn!("[{}] a gateway send hook's `d` is not JSON, frame kept", hook.plugin);
++               log::warn!(
++                  "[{}] a gateway send hook's `d` is not JSON, frame kept",
++                  hook.plugin
++               );
+                continue;
+             };
+-            changed |= fields.get("d").is_none_or(|current| current.get() != d.get());
++            changed |= fields
++               .get("d")
++               .is_none_or(|current| current.get() != d.get());
+             fields.insert("d".to_owned(), d);
+          },
+          Some(FrameVerdict::Keep) | None => {},
+@@ -1223,7 +1266,11 @@ impl Guest {
+             );
+          },
+          None => {
+-            log::info!("[{}] no endpoint {:?} in this build", self.plugin.name, route.endpoint);
++            log::info!(
++               "[{}] no endpoint {:?} in this build",
++               self.plugin.name,
++               route.endpoint
++            );
+          },
+       }
+       lock(&WATCHES).push(Watch {
+@@ -1294,7 +1341,12 @@ async fn api(
+          .into_iter()
+          .collect();
+       platform
+-         .discord(method, &path, headers, body.map_or_default(String::into_bytes))
++         .discord(
++            method,
++            &path,
++            headers,
++            body.map_or_default(String::into_bytes),
++         )
+          .map_err(|err| {
+             match err {
+                crate::discord::DiscordError::NoSession => discord::RequestError::NoSessionYet,
+@@ -1446,7 +1498,10 @@ fn adds_foreign(plugin: &Shared, before: &[u8], after: &str) -> bool {
+       Links::scan(&String::from_utf8_lossy(before)),
+       Links::scan(after),
+    );
+-   plugin.permissions.added(&before, &after, |_| false).is_some()
++   plugin
++      .permissions
++      .added(&before, &after, |_| false)
++      .is_some()
+ }
+ 
+ /// Runs the wasm request interceptors among `matched` on a request the client
+@@ -1500,7 +1555,10 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
+          None => continue,
+       };
+       if adds_foreign(&session.shared, &current, &text) {
+-         log::warn!("[{}] dropped a request rewrite adding a foreign host", session.shared.name);
++         log::warn!(
++            "[{}] dropped a request rewrite adding a foreign host",
++            session.shared.name
++         );
+          continue;
+       }
+       current = text.into_bytes();
+@@ -1535,7 +1593,8 @@ impl Draft {
+    /// The document the next hook sees.
+    fn doc(&mut self, writes: bool) -> BodyDoc {
+       let body = self.doc.get_or_insert_with(|| parse_body(&self.bytes));
+-      // Even a finished writer can retain a readable entity in its resource table.
++      // Even a finished writer can retain a readable entity in its resource
++      // table.
+       if writes && Arc::get_mut(&mut body.doc).is_none() {
+          let snapshot = lock(&body.doc).parsed.clone();
+          body.doc = Doc::shared(snapshot);
+@@ -1588,9 +1647,9 @@ pub fn intercept_response(
+       }
+       let lease = Lease::new(&doc, writes);
+       let view = Body {
+-         root: lease.root(),
++         root:  lease.root(),
+          bytes: Arc::clone(&draft.bytes),
+-         json: is_json,
++         json:  is_json,
+       };
+       let held = lease.clone();
+       let (tx, rx) = mpsc::channel::<Option<discord::Response>>();
+@@ -1639,15 +1698,24 @@ pub fn intercept_response(
+          None if !changed => continue,
+          None => {
+             let Some(text) = written(&lock(&doc).parsed) else {
+-               log::warn!("[{}] dropped a response rewrite nested too deep", session.shared.name);
++               log::warn!(
++                  "[{}] dropped a response rewrite nested too deep",
++                  session.shared.name
++               );
+                draft.doc = None;
+                continue;
+             };
+             (draft.status, text, true)
+          },
+       };
+-      if draft.added_host(&session.shared.permissions, &text).is_some() {
+-         log::warn!("[{}] dropped a response rewrite adding a foreign host", session.shared.name);
++      if draft
++         .added_host(&session.shared.permissions, &text)
++         .is_some()
++      {
++         log::warn!(
++            "[{}] dropped a response rewrite adding a foreign host",
++            session.shared.name
++         );
+          if changed {
+             draft.doc = None;
+          }
+@@ -1684,7 +1752,9 @@ impl<T: Send> stores::HostWithStore<T> for HasSelf<Guest> {
+       query: String,
+       args: Vec<String>,
+    ) -> Result<stores::Rows, String> {
+-      let files = crate::state().ok_or("the runtime has not started")?.files_dir();
++      let files = crate::state()
++         .ok_or("the runtime has not started")?
++         .files_dir();
+       off_thread(&owner(accessor), move || {
+          let found = crate::store::database(&files)
+             .and_then(|database| crate::store::query(&database, &query, &args))
+@@ -1746,17 +1816,17 @@ impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
+          http::Method::Delete => "DELETE",
+       };
+       let fetch = crate::fetch::Request {
+-         url:     request.url,
+-         method:  method.to_owned(),
+-         headers: request.headers,
+-         body:    request.body,
++         url:              request.url,
++         method:           method.to_owned(),
++         headers:          request.headers,
++         body:             request.body,
+          follow_redirects: false,
+       };
+       let sent = off_thread(&plugin, move || {
+          crate::fetch::send_within(fetch, |url| permissions.fetch(url))
+       })
+-         .await
+-         .ok_or_else(|| http::FetchError::Network("no thread".to_owned()))?;
++      .await
++      .ok_or_else(|| http::FetchError::Network("no thread".to_owned()))?;
+       match sent {
+          Ok(response) => {
+             Ok(http::Response {
+@@ -1775,22 +1845,13 @@ impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
+ }
+ 
+ impl native::Host for Guest {
+-   fn call(
+-      &mut self,
+-      library: u32,
+-      name: String,
+-      arg: Vec<u8>,
+-   ) -> Result<Option<Vec<u8>>, String> {
++   fn call(&mut self, library: u32, name: String, arg: Vec<u8>) -> Result<Option<Vec<u8>>, String> {
+       crate::native::call(&self.plugin.name, library, &name, &arg)
+    }
+ }
+ 
+ impl<T: Send> native::HostWithStore<T> for HasSelf<Guest> {
+-   async fn load(
+-      accessor: &Accessor<T, Self>,
+-      url: String,
+-      sha256: String,
+-   ) -> Result<u32, String> {
++   async fn load(accessor: &Accessor<T, Self>, url: String, sha256: String) -> Result<u32, String> {
+       let plugin = owner(accessor);
+       if !crate::native::allowed(&plugin.name) {
+          return Err("waiting for the user to allow native code".to_owned());
+@@ -1892,7 +1953,9 @@ impl Guest {
+       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+       match hold {
+          settings::Hold::Tweak(name) => {
+-            let tweak = name.parse::<Tweak>().map_err(|()| ui::UiError::NotFoundInThisBuild)?;
++            let tweak = name
++               .parse::<Tweak>()
++               .map_err(|()| ui::UiError::NotFoundInThisBuild)?;
+             platform.take(&self.plugin.name, tweak)
+          },
+          settings::Hold::Hide(id) => platform.hide(&self.plugin.name, id),
+@@ -2064,9 +2127,7 @@ impl Guest {
+          })
+          .collect();
+       PanelSpec {
+-         image: panel
+-            .image
+-            .filter(|uri| self.plugin.permissions.image(uri)),
++         image: panel.image.filter(|uri| self.plugin.permissions.image(uri)),
+          title: panel.title,
+          subtitle: panel.subtitle,
+          progress: panel.progress.map(|progress| {
+@@ -2088,9 +2149,13 @@ impl Guest {
+          return;
+       };
+       let (id, before) = (user_panel.id, user_panel.buttons.clone());
+-      let tags = panel
+-         .as_ref()
+-         .map_or_default(|panel| panel.buttons.iter().map(|button| button.tag).collect::<Vec<_>>());
++      let tags = panel.as_ref().map_or_default(|panel| {
++         panel
++            .buttons
++            .iter()
++            .map(|button| button.tag)
++            .collect::<Vec<_>>()
++      });
+       let ids = button_ids(&tags, &before, next_id);
+       let mut mounts = lock(&MOUNTS);
+       for &PanelButtonId { tag, id: button } in &ids {
+@@ -2195,16 +2260,17 @@ fn button_of(node: &NodeData) -> Option<ButtonSpec> {
+       })
+       .collect();
+    Some(ButtonSpec {
+-      label:    button.label.clone(),
+-      icon:     button.icon.clone().map(IconSpec::from),
+-      style:    button.style.into(),
+-      active:   button.active,
++      label: button.label.clone(),
++      icon: button.icon.clone().map(IconSpec::from),
++      style: button.style.into(),
++      active: button.active,
+       disabled: button.disabled,
+       menu,
+    })
+ }
+ 
+-/// Redraws the mounted button at or above `tree`, whose dropdown rows come from its children.
++/// Redraws the mounted button at or above `tree`, whose dropdown rows come from
++/// its children.
+ fn update_mounted(tree: &Arc<Mutex<NodeData>>) {
+    let mut at = Some(Arc::clone(tree));
+    while let Some(node) = at {
+@@ -2252,7 +2318,12 @@ impl ui::HostNode for Guest {
+       Ok(())
+    }
+ 
+-   fn insert(&mut self, node: Resource<Node>, child: Resource<Node>, before: Option<Resource<Node>>) {
++   fn insert(
++      &mut self,
++      node: Resource<Node>,
++      child: Resource<Node>,
++      before: Option<Resource<Node>>,
++   ) {
+       let (Ok(parent), Ok(child)) = (self.tree(&node), self.tree(&child)) else {
+          return;
+       };
+@@ -2272,20 +2343,35 @@ impl ui::HostNode for Guest {
+       let mut below = vec![(Arc::clone(&child), 1)];
+       while let Some((node, level)) = below.pop() {
+          if depth + level > TREE_DEPTH {
+-            log::warn!("[{}] a node tree passed {TREE_DEPTH} levels", self.plugin.name);
++            log::warn!(
++               "[{}] a node tree passed {TREE_DEPTH} levels",
++               self.plugin.name
++            );
+             return;
+          }
+-         below.extend(lock(&node).children.iter().map(|kid| (Arc::clone(kid), level + 1)));
++         below.extend(
++            lock(&node)
++               .children
++               .iter()
++               .map(|kid| (Arc::clone(kid), level + 1)),
++         );
+       }
+       let old = lock(&child).parent.upgrade();
+       if let Some(old) = old {
+-         lock(&old).children.retain(|known| !Arc::ptr_eq(known, &child));
++         lock(&old)
++            .children
++            .retain(|known| !Arc::ptr_eq(known, &child));
+          pages::redraw(&old);
+       }
+       lock(&child).parent = Arc::downgrade(&parent);
+       let mut data = lock(&parent);
+       let at = before
+-         .and_then(|before| data.children.iter().position(|known| Arc::ptr_eq(known, &before)))
++         .and_then(|before| {
++            data
++               .children
++               .iter()
++               .position(|known| Arc::ptr_eq(known, &before))
++         })
+          .unwrap_or(data.children.len());
+       data.children.insert(at, child);
+       drop(data);
+@@ -2352,11 +2438,7 @@ impl ui::HostNode for Guest {
+       self.update_made(&node, Made::Segmented(select))
+    }
+ 
+-   fn create_radio(
+-      &mut self,
+-      tag: u32,
+-      select: ui::Select,
+-   ) -> Result<Resource<Node>, ui::UiError> {
++   fn create_radio(&mut self, tag: u32, select: ui::Select) -> Result<Resource<Node>, ui::UiError> {
+       self.create_control(tag, PageControl::Radio, Made::Radio(select))
+    }
+ 
+@@ -2422,12 +2504,14 @@ impl ui::HostNode for Guest {
+       self.update_made(&node, Made::Slider(slider))
+    }
+ 
+-   fn set_code_highlight(&mut self, node: Resource<Node>, enabled: bool) -> Result<(), ui::UiError> {
++   fn set_code_highlight(
++      &mut self,
++      node: Resource<Node>,
++      enabled: bool,
++   ) -> Result<(), ui::UiError> {
+       let tree = self.tree(&node)?;
+       let mut data = lock(&tree);
+-      let code = |component: &ui::Component| {
+-         matches!(component, ui::Component::Text(text) if text.style == ui::TextStyle::Code)
+-      };
++      let code = |component: &ui::Component| matches!(component, ui::Component::Text(text) if text.style == ui::TextStyle::Code);
+       if !data.component().is_some_and(code) {
+          return Err(ui::UiError::WrongKind);
+       }
+@@ -2527,10 +2611,10 @@ impl ui::Host for Guest {
+       let id = next_id();
+       platform
+          .add_shortcut(id, ShortcutSpec {
+-            key: shortcut.key.into(),
+-            ctrl: shortcut.ctrl,
++            key:   shortcut.key.into(),
++            ctrl:  shortcut.ctrl,
+             shift: shortcut.shift,
+-            alt: shortcut.alt,
++            alt:   shortcut.alt,
+          })
+          .map_err(refusal)?;
+       lock(&MOUNTS).insert(id, Mount {
+@@ -2591,6 +2675,14 @@ impl ui::Host for Guest {
+       self.show_page(title, &root, None)
+    }
+ 
++   fn open_server(
++      &mut self,
++      title: String,
++      root: Resource<Node>,
++   ) -> Result<Resource<Mounted>, ui::UiError> {
++      self.show_server(title, &root)
++   }
++
+    fn open_dialog(
+       &mut self,
+       dialog: ui::Dialog,
+@@ -2918,7 +3010,11 @@ mod tests {
+       for depth in [126, 127] {
+          let text = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+          let tree = serde_json::from_str::<Json>(&text).expect("parses");
+-         assert_eq!(written(&tree).as_deref(), Some(text.as_str()), "{depth} levels");
++         assert_eq!(
++            written(&tree).as_deref(),
++            Some(text.as_str()),
++            "{depth} levels"
++         );
+       }
+       let mut tree = Json::Null;
+       for _ in 0..128 {
+@@ -2930,7 +3026,10 @@ mod tests {
+    }
+ 
+    fn ids(pairs: &[(u32, u64)]) -> Vec<PanelButtonId> {
+-      pairs.iter().map(|&(tag, id)| PanelButtonId { tag, id }).collect()
++      pairs
++         .iter()
++         .map(|&(tag, id)| PanelButtonId { tag, id })
++         .collect()
+    }
+ 
+    #[test]
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index 9e473f2..e5e7427 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -14,9 +14,9 @@
+ 
+ pub mod actions;
+ pub mod appearance;
+-pub mod completions;
+ mod bindings;
+ pub mod commands;
++pub mod completions;
+ pub mod decorations;
+ pub mod endpoint;
+ pub mod entities;
+@@ -185,23 +185,23 @@ const GRANTED: [(&str, Option<Permission>); 23] = [
+ 
+ /// What a guest's store holds: the host side of every resource it created.
+ pub struct Guest {
+-   plugin:   Arc<Shared>,
++   plugin:      Arc<Shared>,
+    /// The session that owns this store, which registrations hold.
+-   session:  Weak<Session>,
+-   table:    ResourceTable,
++   session:     Weak<Session>,
++   table:       ResourceTable,
+    /// What each held switch holds, by setting key.
+-   holds:    BTreeMap<String, imports::Held>,
++   holds:       BTreeMap<String, imports::Held>,
+    gif_handler: bool,
+-   blocking: bool,
++   blocking:    bool,
+    /// Time the guest has run since its tasks last all waited on the host,
+    /// for the async budget. Time queued behind other plugins doesn't count.
+-   burst:    Duration,
++   burst:       Duration,
+    /// The thread CPU time when the running call started, and how much of it
+    /// the call may use.
+-   cpu_at:   Duration,
+-   allowed:  Duration,
++   cpu_at:      Duration,
++   allowed:     Duration,
+    /// Why `init` refused, which the executor turns into the failed state.
+-   refused:  Option<String>,
++   refused:     Option<String>,
+ }
+ 
+ /// A plugin's state that outlives its store across restarts.
+@@ -275,7 +275,6 @@ impl Exports {
+    }
+ }
+ 
+-
+ /// Work the executor runs inside `run_concurrent`.
+ type Job = Box<
+    dyn for<'a> FnOnce(
+@@ -506,7 +505,10 @@ impl Host {
+ 
+    /// Where the code compiled from `bytes` is cached.
+    fn cache_path(&self, bytes: &[u8]) -> PathBuf {
+-      self.cache.join(format!("{}.cwasm", crate::hex(&sha2::Sha256::digest(bytes))))
++      self.cache.join(format!(
++         "{}.cwasm",
++         crate::hex(&sha2::Sha256::digest(bytes))
++      ))
+    }
+ 
+    /// The code cached at `cached`. One that exists and won't load is logged,
+@@ -576,18 +578,21 @@ impl Host {
+ 
+    fn checked(&self, name: &str, bytes: &[u8], manifest: Manifest) -> Result<Checked, WasmError> {
+       if !manifest.platform.supported() {
+-         // Keep foreign components visible without compiling them or resolving their imports.
++         // Keep foreign components visible without compiling them or resolving
++         // their imports.
+          if !wasmparser::Parser::is_component(bytes) {
+             return Err(WasmError::Compile {
+-               name: name.to_owned(),
++               name:    name.to_owned(),
+                message: "expected a WebAssembly component".to_owned(),
+             });
+          }
+          wasmparser::Validator::new()
+             .validate_all(bytes)
+-            .map_err(|err| WasmError::Compile {
+-               name:    name.to_owned(),
+-               message: err.to_string(),
++            .map_err(|err| {
++               WasmError::Compile {
++                  name:    name.to_owned(),
++                  message: err.to_string(),
++               }
+             })?;
+          return Ok(Checked {
+             manifest,
+@@ -675,13 +680,13 @@ impl Host {
+       let token = token();
+       let plugin = Arc::new(Plugin {
+          shared: Arc::new(Shared {
+-            name:        name.to_owned(),
++            name: name.to_owned(),
+             permissions: Arc::new(permissions),
+-            specs:       Mutex::new(Vec::new()),
+-            chosen:      Mutex::new(chosen),
+-            stored:      imports::stored(&storage),
++            specs: Mutex::new(Vec::new()),
++            chosen: Mutex::new(chosen),
++            stored: imports::stored(&storage),
+             storage,
+-            io:          Mutex::default(),
++            io: Mutex::default(),
+          }),
+          bytes: bytes.into(),
+          header,
+@@ -711,16 +716,16 @@ impl Host {
+          Arc::downgrade(plugin),
+       ));
+       let guest = Guest {
+-         plugin:   Arc::clone(&plugin.shared),
+-         session:  Arc::downgrade(&session),
+-         table:    ResourceTable::new(),
+-         holds:    BTreeMap::new(),
++         plugin:      Arc::clone(&plugin.shared),
++         session:     Arc::downgrade(&session),
++         table:       ResourceTable::new(),
++         holds:       BTreeMap::new(),
+          gif_handler: false,
+-         blocking: false,
+-         burst:    Duration::ZERO,
+-         cpu_at:   Duration::ZERO,
+-         allowed:  Duration::ZERO,
+-         refused:  None,
++         blocking:    false,
++         burst:       Duration::ZERO,
++         cpu_at:      Duration::ZERO,
++         allowed:     Duration::ZERO,
++         refused:     None,
+       };
+       let mut store = session::store(&self.engine, guest);
+       session::arm(&mut store, INSTANTIATE_BUDGET);
+@@ -1075,7 +1080,11 @@ impl Plugin {
+    fn trapped_in(self: &Arc<Self>, session: &Arc<Session>, err: &wasmtime::Error) {
+       let name = &self.shared.name;
+       let mut state = lock(&self.state);
+-      let Lifecycle::Running { session: now, traps } = &*state else {
++      let Lifecycle::Running {
++         session: now,
++         traps,
++      } = &*state
++      else {
+          return;
+       };
+       if !Arc::ptr_eq(now, session) {
+@@ -1139,7 +1148,11 @@ impl Plugin {
+       let specs = lock(&self.shared.specs).clone();
+       let chosen = lock(&self.shared.chosen).clone();
+       let state = match &*lock(&self.state) {
+-         Lifecycle::Unsupported { requested } => PluginState::Unsupported { requested: *requested },
++         Lifecycle::Unsupported { requested } => {
++            PluginState::Unsupported {
++               requested: *requested,
++            }
++         },
+          Lifecycle::Off => PluginState::Off,
+          Lifecycle::Failed(error) => PluginState::Failed(error.clone()),
+          _ => PluginState::On,
+@@ -1335,7 +1348,8 @@ mod platform_tests {
+ 
+    #[test]
+    fn foreign_component_stays_listed_without_a_session() {
+-      // A valid component containing only a manifest. It has no lifecycle export to start.
++      // A valid component containing only a manifest. It has no lifecycle
++      // export to start.
+       let section = b"\x10sunbird:manifest{\"platform\":\"unknown\", \"enabled\":false}";
+       let mut bytes = b"\0asm\x0d\0\x01\0\0".to_vec();
+       bytes.push(u8::try_from(section.len()).unwrap());
+@@ -1344,9 +1358,15 @@ mod platform_tests {
+       let host = start(&dir).unwrap();
+       let name = "unsupported-fixture";
+       let checked = host.check(name, &bytes).unwrap();
+-      let choices = Choices { enabled: Some(true), ..Choices::default() };
++      let choices = Choices {
++         enabled: Some(true),
++         ..Choices::default()
++      };
+       assert!(!host.load_checked(name, bytes, choices, checked, dir.join("storage.json")));
+-      assert!(matches!(host.set_enabled(name, true), Err(crate::ToggleError::Unsupported)));
++      assert!(matches!(
++         host.set_enabled(name, true),
++         Err(crate::ToggleError::Unsupported)
++      ));
+       host.reload(name);
+       let plugin = host.plugin(name).unwrap();
+       assert!(!plugin.info().state.is_on());
+diff --git a/crates/runtime/src/wasm/pages.rs b/crates/runtime/src/wasm/pages.rs
+index 6816c84..ac76eaa 100644
+--- a/crates/runtime/src/wasm/pages.rs
++++ b/crates/runtime/src/wasm/pages.rs
+@@ -276,7 +276,11 @@ fn kind(data: &NodeData, component: &ui::Component) -> PageKind {
+                ui::TextStyle::Muted => TextStyle::Muted,
+                ui::TextStyle::Heading => TextStyle::Heading,
+                ui::TextStyle::Label => TextStyle::Label,
+-               ui::TextStyle::Code => TextStyle::Code { highlight: data.highlight },
++               ui::TextStyle::Code => {
++                  TextStyle::Code {
++                     highlight: data.highlight,
++                  }
++               },
+             },
+             color: text.color,
+          }
+@@ -400,6 +404,12 @@ pub(crate) fn redraw(node: &Arc<Mutex<NodeData>>) {
+    }
+ }
+ 
++enum Destination<'a> {
++   Page,
++   Server,
++   Profile(&'a WasmTab, u64),
++}
++
+ impl Guest {
+    /// Shows `root`'s tree as a page of its own, or with `tab` as that tab's
+    /// page on the user's profile.
+@@ -409,7 +419,18 @@ impl Guest {
+       root: &Resource<Node>,
+       tab: Option<(&WasmTab, u64)>,
+    ) -> Result<Resource<Mounted>, ui::UiError> {
+-      self.show(title, root, None, tab)
++      let destination = tab.map_or(Destination::Page, |(tab, user)| {
++         Destination::Profile(tab, user)
++      });
++      self.show(title, root, None, destination)
++   }
++
++   pub(crate) fn show_server(
++      &mut self,
++      title: String,
++      root: &Resource<Node>,
++   ) -> Result<Resource<Mounted>, ui::UiError> {
++      self.show(title, root, None, Destination::Server)
+    }
+ 
+    /// Shows `root`'s tree as a dialog, with `footer`'s buttons in its footer.
+@@ -425,7 +446,7 @@ impl Guest {
+          size: dialog.size.into(),
+          footer,
+       };
+-      self.show(dialog.title, root, Some(shown), None)
++      self.show(dialog.title, root, Some(shown), Destination::Page)
+    }
+ 
+    /// A tree no page shows and no node holds, which a page can show.
+@@ -448,7 +469,7 @@ impl Guest {
+       title: String,
+       root: &Resource<Node>,
+       dialog: Option<Dialog>,
+-      tab: Option<(&WasmTab, u64)>,
++      destination: Destination<'_>,
+    ) -> Result<Resource<Mounted>, ui::UiError> {
+       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+       let tree = self.free_tree(root)?;
+@@ -476,9 +497,10 @@ impl Guest {
+          lock(footer).page = Some(id);
+       }
+       lock(&PAGES).insert(id, Page { keys, ..page });
+-      let shown = match tab {
+-         Some((tab, user)) => platform.show_tab(tab, user, id, &spec),
+-         None => platform.open_page(id, &spec),
++      let shown = match destination {
++         Destination::Profile(tab, user) => platform.show_tab(tab, user, id, &spec),
++         Destination::Page => platform.open_page(id, &spec),
++         Destination::Server => platform.open_server(id, &spec),
+       };
+       if let Err(refused) = shown {
+          let page = lock(&PAGES).remove(&id);
+diff --git a/crates/runtime/src/wasm/picks.rs b/crates/runtime/src/wasm/picks.rs
+index f61669b..bec5d44 100644
+--- a/crates/runtime/src/wasm/picks.rs
++++ b/crates/runtime/src/wasm/picks.rs
+@@ -103,7 +103,11 @@ pub fn emoji(emoji: u64, channel: Option<u64>) -> Option<String> {
+          .upgrade()?
+          .blocking(async |accessor, exports| {
+             match exports.messages.as_ref() {
+-               Some(handler) => handler.call_on_emoji_pick(accessor, tag, emoji, place).await,
++               Some(handler) => {
++                  handler
++                     .call_on_emoji_pick(accessor, tag, emoji, place)
++                     .await
++               },
+                None => Ok(None),
+             }
+          })
+diff --git a/crates/runtime/src/wasm/regex.rs b/crates/runtime/src/wasm/regex.rs
+index 4d2a2e9..1a103e4 100644
+--- a/crates/runtime/src/wasm/regex.rs
++++ b/crates/runtime/src/wasm/regex.rs
+@@ -99,7 +99,12 @@ impl HostPattern for Guest {
+          .map(|found| {
+             Found {
+                whole:  span(found.range()),
+-               groups: found.captures.iter().cloned().map(|group| group.map(span)).collect(),
++               groups: found
++                  .captures
++                  .iter()
++                  .cloned()
++                  .map(|group| group.map(span))
++                  .collect(),
+             }
+          })
+          .collect()
+diff --git a/crates/runtime/src/wasm/session.rs b/crates/runtime/src/wasm/session.rs
+index 336e991..7505a7e 100644
+--- a/crates/runtime/src/wasm/session.rs
++++ b/crates/runtime/src/wasm/session.rs
+@@ -7,8 +7,8 @@
+ //!   export is a sync WIT `func`, so it can't wait on the host, and the epoch
+ //!   deadline bounds it.
+ //! - One executor thread steps every plugin's async work: it locks a store,
+-//!   polls `run_concurrent` until nothing can progress, and lets go. A store
+-//!   is never locked while its tasks wait on the host.
++//!   polls `run_concurrent` until nothing can progress, and lets go. A store is
++//!   never locked while its tasks wait on the host.
+ //! - One epoch thread ticks only while guest code runs.
+ 
+ use std::{
+@@ -277,18 +277,16 @@ impl Session {
+          let session = Arc::downgrade(self);
+          let name = self.shared.name.clone();
+          self.in_flight.fetch_add(1, Ordering::AcqRel);
+-         let spawned = store.spawn(
+-            async move |accessor: &Accessor<Guest>| {
+-               let outcome = job(accessor, instance).await;
+-               if let Some(session) = session.upgrade() {
+-                  session.in_flight.fetch_sub(1, Ordering::AcqRel);
+-               }
+-               if let Err(err) = &outcome {
+-                  log::error!("[{name}] {err:#}");
+-               }
+-               outcome
+-            },
+-         );
++         let spawned = store.spawn(async move |accessor: &Accessor<Guest>| {
++            let outcome = job(accessor, instance).await;
++            if let Some(session) = session.upgrade() {
++               session.in_flight.fetch_sub(1, Ordering::AcqRel);
++            }
++            if let Err(err) = &outcome {
++               log::error!("[{name}] {err:#}");
++            }
++            outcome
++         });
+          if spawned.is_err() {
+             self.in_flight.fetch_sub(1, Ordering::AcqRel);
+          }
+@@ -302,7 +300,9 @@ impl Session {
+       };
+       clock.leave();
+       let guest = store.data_mut();
+-      guest.burst += thread_cpu().unwrap_or_default().saturating_sub(guest.cpu_at);
++      guest.burst += thread_cpu()
++         .unwrap_or_default()
++         .saturating_sub(guest.cpu_at);
+       match polled {
+          Poll::Ready(Err(err)) => Some(err),
+          Poll::Ready(Ok(())) | Poll::Pending => {
+@@ -339,7 +339,11 @@ pub(crate) fn store(engine: &Engine, guest: Guest) -> Store<Guest> {
+    store.epoch_deadline_callback(|state| {
+       let guest = state.data();
+       let left = thread_cpu()
+-         .map(|now| guest.allowed.saturating_sub(now.saturating_sub(guest.cpu_at)))
++         .map(|now| {
++            guest
++               .allowed
++               .saturating_sub(now.saturating_sub(guest.cpu_at))
++         })
+          .filter(|left| !left.is_zero());
+       Ok(left.map_or(UpdateDeadline::Interrupt, |left| {
+          UpdateDeadline::Continue(ticks(left).max(1))
+@@ -467,7 +471,10 @@ impl Caller {
+             thread::park();
+          }
+       };
+-      (output, caller.state.swap(DONE, Ordering::AcqRel) == WOKEN || woken)
++      (
++         output,
++         caller.state.swap(DONE, Ordering::AcqRel) == WOKEN || woken,
++      )
+    }
+ }
+ 
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index 719834d..2c5f253 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -735,6 +735,13 @@ dependencies = [
+  "semver",
+ ]
+ 
++[[package]]
++name = "who-pinged-me"
++version = "2.0.1"
++dependencies = [
++ "sunbird-sdk",
++]
++
+ [[package]]
+ name = "wit-bindgen"
+ version = "0.63.0"
+diff --git a/plugins/Cargo.toml b/plugins/Cargo.toml
+index fdf038d..7eea9e9 100644
+--- a/plugins/Cargo.toml
++++ b/plugins/Cargo.toml
+@@ -65,6 +65,7 @@ members  = [
+   "view-icons",
+   "view-raw",
+   "voice-indicator",
++  "who-pinged-me",
+ ]
+ resolver = "3"
+ 
+diff --git a/wit/messages.wit b/wit/messages.wit
+index 39cf09c..ae4f4ab 100644
+--- a/wit/messages.wit
++++ b/wit/messages.wit
+@@ -15,6 +15,20 @@ interface messages {
+    /// Sticker sends from the picker ask `on-sticker-pick` first, and stickers that need Nitro
+    /// reach it in place of the Nitro ad.
+    hook-sticker-picks: func(tag: u32) -> pick-hook;
++
++   /// Adds a message to the client's local view. It is never sent to Discord.
++   add-local: func(
++      channel-id: string,
++      content: string,
++      author: string,
++      author-id: option<string>,
++      avatar: option<string>,
++      guild-id: option<string>,
++      bot: bool,
++      embeds: string,
++   ) -> option<string>;
++   /// Removes a message previously added with `add-local`.
++   delete-local: func(channel-id: string, id: string) -> bool;
+ }
+ 
+ interface messages-handler {
+diff --git a/wit/ui.wit b/wit/ui.wit
+index 52e23e6..655680a 100644
+--- a/wit/ui.wit
++++ b/wit/ui.wit
+@@ -361,6 +361,12 @@ interface ui {
+    /// `root` and everything under it as a page of its own, redrawn as nodes change. The root's
+    /// tag gets `dismissed` when the user closes it.
+    open-page: func(title: string, root: borrow<node>) -> result<mounted, ui-error>;
++
++   /// Opens a local server in the desktop workspace. The root has the channel
++   /// sidebar, a header row (title, actions, search, optional filters), the scrollable feed,
++   /// and optionally an authors sidebar. The original two-child sidebar and
++   /// content layout is also supported.
++   open-server: func(title: string, root: borrow<node>) -> result<mounted, ui-error>;
+    /// `root` as a Discord dialog, with the buttons in `footer` in its footer in place of Close.
+    /// Footer buttons send `press` to their tags and Enter presses the primary one. The root's tag
+    /// gets `dismissed` when the user closes the dialog. Phones show it as a page with the footer
