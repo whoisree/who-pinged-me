@@ -1,5 +1,5 @@
 // @description Shows your pings locally in native server channels. made by ree
-// @version 2.1.0
+// @version 2.1.1
 // @author ree
 // @platform desktop
 // @permissions gateway messages discord-read discord-write
@@ -10,6 +10,8 @@
     const { discord, gateway, messages, settings, storage, ui } = phoenix;
     const maxPings = 500;
     const pageSize = 100;
+    const discordEpoch = 1_420_070_400_000n;
+    const localWorkerBit = 1n << 21n;
     let active = true;
     let account = null;
     let accountLookup;
@@ -54,7 +56,8 @@
     }
 
     function id(value) {
-        return typeof value === "string" && /^[1-9]\d{0,19}$/.test(value) ? value : null;
+        return typeof value === "string" && /^[1-9]\d{0,19}$/.test(value)
+            && (value.length < 20 || value <= "18446744073709551615") ? value : null;
     }
 
     function sortNewest(a, b) {
@@ -172,6 +175,34 @@
         return lines.join("\n");
     }
 
+    function addCopy(channel, guild, entry) {
+        const originalId = BigInt(entry.id);
+        const originalTime = Number((originalId >> 22n) + discordEpoch);
+        const timestamp = new Date(originalTime).toISOString();
+        // Change a worker bit so the copy has its own ID without changing its date.
+        const localId = (originalId ^ localWorkerBit).toString();
+        if (gateway.messageCreate && phoenix.enqueue) {
+            try {
+                phoenix.enqueue(gateway.messageCreate, {
+                    id: localId, nonce: localId, channel_id: channel, guild_id: guild,
+                    content: entry.content, timestamp, edited_timestamp: null,
+                    type: 0, flags: 64, tts: false, mention_everyone: false, pinned: false,
+                    mentions: [], mention_roles: [], attachments: [], embeds: [], components: [],
+                    author: {
+                        id: "0", username: entry.name, global_name: entry.name,
+                        discriminator: "0000", avatar: null, bot: true, public_flags: 0,
+                    },
+                });
+                return localId;
+            } catch {
+                // The gateway may refuse URLs the client has not seen, including ones in old history.
+            }
+        }
+        const time = Math.floor(originalTime / 1000);
+        return messages.addLocal(channel, "Originally sent <t:" + time + ":f>\n" + entry.content,
+            { author: entry.name, guildId: guild });
+    }
+
     function redraw() {
         if (!inbox) return;
         const author = id(options.nativeAuthorId.trim());
@@ -184,17 +215,18 @@
         for (const kind of ["replies", "mentions"]) {
             const channel = inbox.channels[kind];
             const entries = selected.filter(ping => Boolean(ping.replyTo) === (kind === "replies"))
-                .map(ping => ({ name: ping.name, content: body(ping) }));
+                .map(ping => ({ id: ping.id, name: ping.name, content: body(ping) }));
             const rows = inbox.rows.get(channel);
             let prefix = 0;
             while (prefix < rows.length && prefix < entries.length
-                && rows[prefix].name === entries[prefix].name && rows[prefix].content === entries[prefix].content) prefix++;
+                && rows[prefix].id === entries[prefix].id && rows[prefix].name === entries[prefix].name
+                && rows[prefix].content === entries[prefix].content) prefix++;
             while (rows.length > prefix) {
                 messages.deleteLocal(channel, rows[rows.length - 1].localId);
                 rows.pop();
             }
             for (const entry of entries.slice(prefix)) {
-                const localId = messages.addLocal(channel, entry.content, { author: entry.name, guildId: inbox.guild });
+                const localId = addCopy(channel, inbox.guild, entry);
                 rows.push({ ...entry, localId });
             }
         }
